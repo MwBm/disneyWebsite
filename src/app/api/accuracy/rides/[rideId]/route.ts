@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/db";
 import { cachedJson } from "@/lib/http";
+import { rateLimitResponse, type RouteRateLimit } from "@/lib/rate-limit";
 import { DISNEYLAND_PARK_ID, isParkId, type ParkId } from "@/lib/parks";
 
 /** Predicted-vs-actual points for one ride, for the accuracy chart. */
@@ -11,6 +12,9 @@ const CACHE_SECONDS = 1800;
 const WINDOW_DAYS = 30;
 const DEFAULT_LIMIT = 48;
 const MAX_LIMIT = 500;
+
+/** rideId × limit × park are caller-chosen cache keys; cap the misses one client can force. */
+const RATE_LIMIT: RouteRateLimit = { bucket: "accuracy-ride", limit: 30, windowMs: 60_000 };
 
 const ParamsSchema = z.object({
   rideId: z.coerce.number().int().positive(),
@@ -32,6 +36,9 @@ export async function GET(
   req: NextRequest,
   { params }: { params: Promise<{ rideId: string }> }
 ) {
+  const limited = rateLimitResponse(req, RATE_LIMIT);
+  if (limited) return limited;
+
   const parsedParams = ParamsSchema.safeParse(await params);
   if (!parsedParams.success) {
     return NextResponse.json({ error: "Invalid ride id" }, { status: 400 });

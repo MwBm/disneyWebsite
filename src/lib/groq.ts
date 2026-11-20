@@ -3,6 +3,7 @@ import { crowdLabel } from "./crowd";
 import { format } from "date-fns";
 import { GROQ_TEXT_MODEL } from "./groq-models";
 import { PARK_TIME_ZONE } from "./park-time";
+import type { DayForecastSource } from "./forecast";
 
 function getGroqClient() {
   const apiKey = process.env.GROQ_API_KEY;
@@ -21,15 +22,15 @@ export type ChatForecast = {
   peakWait: number;
 };
 
-export type ChatForecastSource = "ml" | "historical" | "unavailable";
-
 export type ChatSystemContext = {
   liveWaits: { name: string; waitTime: number; isOpen: boolean }[];
   crowdScore: number | null;
   now: Date;
+  /** The park the selected-date forecasts describe. */
+  parkName: string;
   visitDate: string;
   visitForecasts: ChatForecast[];
-  visitForecastSource: ChatForecastSource;
+  visitForecastSource: DayForecastSource;
 };
 
 function formatParkNow(date: Date): string {
@@ -93,6 +94,7 @@ export function buildChatSystemPrompt({
   liveWaits,
   crowdScore,
   now,
+  parkName,
   visitDate,
   visitForecasts,
   visitForecastSource,
@@ -127,9 +129,10 @@ export function buildChatSystemPrompt({
         ? "historical same-weekday averages for the selected date"
         : "no date-specific wait forecast is available";
 
-  return `You are a helpful Disneyland trip planning assistant with current park data and a selected trip date.
+  return `You are a helpful Disneyland Resort trip planning assistant with current park data and a selected trip date and park.
 
 Current park date/time (America/Los_Angeles): ${currentDateTime}
+Selected park: ${parkName}
 Selected visit date: ${visitDateStr}
 Selected-date crowd score: ${crowdScore ?? "N/A"}/100 (${label})
 Selected-date forecast source: ${visitData}
@@ -140,7 +143,7 @@ ${topForecasts || "No per-ride forecast is available for this date."}
 Selected-date lowest-wait ride forecasts:
 ${lowestForecasts || "No per-ride forecast is available for this date."}
 
-Current top wait times (these are live now, not a prediction for the selected date):
+Current top wait times across both parks (these are live now, not a prediction for the selected date):
 ${openRides}
 
 Answer questions about wait times, ride recommendations, itinerary planning, and park tips. Use selected-date forecasts for future-date planning and live waits only for advice about right now. When selected-date data is unavailable, say that clearly but still offer general, date-aware planning guidance. Do not claim that you only have data for today.

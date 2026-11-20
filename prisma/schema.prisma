@@ -40,8 +40,9 @@ model DailyForecast {
   @@index([parkId, forecastFor])
 }
 
-// Stores per-date signals used to improve crowd score accuracy:
-// Disney ticket tier, holiday/school-break flags, weather forecast, and Groq adjustment.
+// Per-date, per-park signals the model trains and predicts on: Disney ticket
+// tier, holiday/school-break flags and weather. Written daily by
+// /api/cron/sync-date-context; read by ml-service/pipeline.py.
 model DateContext {
   id              String    @id @default(uuid())
   date            DateTime // midnight UTC for the local park date
@@ -50,40 +51,17 @@ model DateContext {
   isHoliday       Boolean   @default(false)
   isSchoolBreak   Boolean   @default(false)
   specialEvent    String?
-  tierFetchedAt   DateTime? // when tier was last fetched; re-fetch after 24h
-  tierSource      String?   // e.g. "disney-ticketing"
-  groqDowEstimate Json?     // cached Map<dow, score> from estimateDowCrowdScores
+  tierFetchedAt   DateTime? // when tier was last fetched; re-fetched after SYNC_FRESH_HOURS (src/lib/date-context.ts)
+  tierSource      String?   // e.g. "themeparks-wiki"
   // Weather fields (Open-Meteo; climatological fallback beyond 16-day forecast window)
   tempHigh        Float?    // forecast high temperature in Fahrenheit
   tempLow         Float?    // forecast low temperature in Fahrenheit
   precipMm        Float?    // total precipitation in mm
   isRainy         Boolean?  // true when precipMm >= 2.5
   weatherFetchedAt DateTime? // when weather was last fetched
-  // Groq post-process adjustment applied on top of XGBoost crowd score
-  groqAdjustment  Float?    // points to add to mlCrowdScore (bounded ±35)
-  groqReasoning   String?   // one-sentence explanation from Groq
-  groqAdjustedAt  DateTime? // when groqAdjustment was last computed; re-sync after 7 days
-
-  predictions     Prediction[]
 
   @@unique([parkId, date])
   @@index([date])
-}
-
-// Accuracy join table: maps a historical prediction to actual wait for a given date.
-model Prediction {
-  id              String      @id @default(uuid())
-  rideId          Int
-  rideName        String
-  predictedFor    DateTime
-  predictedWait   Int
-  actualWait      Int?        // filled in after the day passes
-  dateContextId   String?
-  dateContext     DateContext? @relation(fields: [dateContextId], references: [id])
-  createdAt       DateTime    @default(now())
-
-  @@index([rideId, predictedFor])
-  @@index([dateContextId])
 }
 
 // Which ml-service job wrote a CollectRun row. Keep in sync with

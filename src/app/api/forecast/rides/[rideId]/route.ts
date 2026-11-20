@@ -6,12 +6,12 @@ import {
   getRideForecastHoursForDate,
 } from "@/lib/forecast-queries";
 import { cachedJson } from "@/lib/http";
-import { rateLimitResponse } from "@/lib/rate-limit";
+import { rateLimitResponse, type RouteRateLimit } from "@/lib/rate-limit";
 import { DISNEYLAND_PARK_ID, isParkId, type ParkId } from "@/lib/parks";
 
 /** Hourly forecast points for the selected ride and park date. */
 const CACHE_SECONDS = 1800;
-const RATE_LIMIT = { limit: 30, windowMs: 60_000 };
+const RATE_LIMIT: RouteRateLimit = { bucket: "forecast-ride", limit: 30, windowMs: 60_000 };
 
 const ParamsSchema = z.object({
   rideId: z.coerce.number().int().positive(),

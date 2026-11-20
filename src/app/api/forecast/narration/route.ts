@@ -1,20 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 import { isValid, parseISO } from "date-fns";
 import { z } from "zod";
-import { deriveCrowdScore, HISTORICAL_FALLBACK_CONFIDENCE } from "@/lib/crowd";
-import { getCrowdScoreForDate } from "@/lib/forecast";
-import {
-  getHistoricalRideWaitsForDate,
-  getRideForecastsForDate,
-  type RideDayForecast,
-} from "@/lib/forecast-queries";
+import { resolveDayForecast } from "@/lib/forecast";
 import { narrateForecast } from "@/lib/groq";
 import { cachedJson } from "@/lib/http";
-import { rateLimitResponse } from "@/lib/rate-limit";
+import { rateLimitResponse, type RouteRateLimit } from "@/lib/rate-limit";
 import { DISNEYLAND_PARK_ID, isParkId, type ParkId } from "@/lib/parks";
 
 const CACHE_SECONDS = 1800;
-const RATE_LIMIT = { limit: 10, windowMs: 60_000 };
+const RATE_LIMIT: RouteRateLimit = { bucket: "forecast-narration", limit: 10, windowMs: 60_000 };
 
 const QuerySchema = z.object({
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine((value) => isValid(parseISO(value))),
@@ -39,23 +33,7 @@ export async function GET(req: NextRequest) {
 
   const { date } = parsed.data;
   const parkId = parsed.data.park as ParkId;
-  const [mlForecasts, mlCrowdScore] = await Promise.all([
-    getRideForecastsForDate(date, parkId),
-    getCrowdScoreForDate(date, parkId),
-  ]);
-
-  let forecasts = mlForecasts;
-  let crowdScore = mlCrowdScore;
-  if (forecasts.length === 0) {
-    const historical = await getHistoricalRideWaitsForDate(date, parkId);
-    forecasts = historical.map((ride): RideDayForecast => ({
-      ...ride,
-      mlConfidence: HISTORICAL_FALLBACK_CONFIDENCE,
-    }));
-    crowdScore = forecasts.length
-      ? deriveCrowdScore(forecasts.reduce((sum, ride) => sum + ride.avgWait, 0) / forecasts.length)
-      : null;
-  }
+  const { forecasts, crowdScore } = await resolveDayForecast(date, parkId);
 
   if (crowdScore === null || forecasts.length === 0) {
     return cachedJson({ date, parkId, narration: null }, CACHE_SECONDS);

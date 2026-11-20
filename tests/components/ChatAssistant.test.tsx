@@ -73,9 +73,32 @@ describe("ChatAssistant", () => {
     const request = (global.fetch as jest.Mock).mock.calls[0][1];
     expect(JSON.parse(request.body)).toEqual(expect.objectContaining({
       date: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
+      park: 16,
       messages: [{ role: "user", content: "hi" }],
     }));
     expect(container.textContent).toContain("hi");
+  });
+
+  it("sends the park chosen in the park picker", async () => {
+    global.fetch = makeEmptyStreamFetch();
+
+    const dcaButton = [...container.querySelectorAll("button")]
+      .find((b) => b.textContent === "Disney California Adventure")!;
+    act(() => { dcaButton.click(); });
+    expect(dcaButton.getAttribute("aria-pressed")).toBe("true");
+
+    const input = container.querySelector("input") as HTMLInputElement;
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!;
+      setter.call(input, "hi");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true }));
+    });
+
+    const request = (global.fetch as jest.Mock).mock.calls[0][1];
+    expect(JSON.parse(request.body).park).toBe(17);
   });
 
   it("shows error message when fetch rejects", async () => {

@@ -10,7 +10,7 @@
 | `freshness.yml` | Daily 13:47 UTC + dispatch | 10 min | Alert when the forecast window, training, or archive is stale |
 | `train.yml` | Daily 06:17 UTC + dispatch | 20 min | Retrain on all history, write the 30-day forecast window and its daily projections |
 | `archive.yml` | Sundays 09:00 UTC + dispatch | 10 min | Raw rows older than 30 days → `HourlyWaitSummary`; apply every table's retention |
-| `sync-date-context.yml` | 1st of month 10:00 UTC + dispatch | 10 min | Tier, holiday and weather via the Vercel endpoint |
+| `sync-date-context.yml` | Daily 05:30 UTC + dispatch | 10 min | Tier, holiday and weather via the Vercel endpoint |
 | `import-dca-history.yml` | Dispatch only | 15 min | One-time DCA Kaggle backfill |
 | `ci.yml` | Every push and pull request | 5–15 min per job | Types, lint, tests, build, integration suites, actionlint ([runbook-tests.md](runbook-tests.md)) |
 
@@ -85,15 +85,15 @@ Training reads every unarchived raw row, so a late archive loses nothing, but ea
 
 ## `sync-date-context.yml`: date-context sync
 
-**Trigger:** 1st of each month at 10:00 UTC, or dispatch.
+**Trigger:** daily at 05:30 UTC, ahead of `train.yml` (06:17 UTC), or dispatch. `ml-service/tests/test_workflows.py` fails if the sync stops being daily or starts less than 30 minutes before training.
 
 Calls `GET $APP_URL/api/cron/sync-date-context` with `Authorization: Bearer $CRON_SECRET`. The endpoint:
 
 1. Fetches the park schedule from ThemeParks.wiki (hours and Lightning Lane price → tier 0–5, plus ticketed events)
 2. Fetches Open-Meteo weather for the next 16 days, and uses climatological normals beyond that
-3. Upserts `DateContext` rows (tier, holiday, school break, weather) for both parks for the next 365 days, skipping dates refreshed in the last 24 h
+3. Upserts `DateContext` rows (tier, holiday, school break, weather) for both parks for the next 365 days, skipping dates refreshed in the last 12 h
 
-A failed upsert for one date doesn't stop the others. Because the sync runs monthly, stored weather for most dates is the climatological normal, or a forecast fetched up to a month earlier. See [runbook-api.md](runbook-api.md#apicronsync-date-context-date-context-sync).
+A failed upsert for one date doesn't stop the others. Each nightly training run therefore reads ticket tiers and a 16-day weather forecast refreshed that morning, with climatological normals beyond 16 days. See [runbook-api.md](runbook-api.md#apicronsync-date-context-date-context-sync).
 
 ---
 

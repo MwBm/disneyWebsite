@@ -5,7 +5,7 @@
 All routes are Next.js App Router route handlers with no shared state between requests, except each instance's in-memory rate-limit counters.
 
 - **Caching:** cached routes send `Cache-Control: public, s-maxage=N, stale-while-revalidate=2N` through `cachedJson` (`src/lib/http.ts`). Vercel's CDN caches per full URL. `export const revalidate` is not used: Next ignores it in routes that read search params.
-- **Rate limits:** `rateLimitResponse` (`src/lib/rate-limit.ts`) returns 429 with `Retry-After` once a client goes over. The limits are per serverless instance and best-effort.
+- **Rate limits:** `rateLimitResponse` (`src/lib/rate-limit.ts`) returns 429 with `Retry-After` once a client goes over. Each route counts in its own named bucket, so traffic on one route never uses up another's quota. The limits are per serverless instance and best-effort. Every route is either Bearer-guarded or rate-limited: the CDN keys its cache on the full URL, so any query string reaches the handler. `tests/api/route-guards.test.ts` fails on a route with neither guard, or on a duplicated bucket name.
 - **Validation:** bad input returns 400 with `{ error }` (Zod field errors where a schema applies).
 - **Park:** every forecast, calendar and per-ride route takes an optional `?park=16|17` (16 = Disneyland, 17 = Disney California Adventure; default 16). Any other value returns 400.
 - **Data collection** is not an API route: the Python jobs write the database directly. See [runbook-cron.md](runbook-cron.md) and [runbook-ml-service.md](runbook-ml-service.md).
@@ -17,10 +17,10 @@ All routes are Next.js App Router route handlers with no shared state between re
 | `/api/forecast/narration` | GET | none | 10/min | 30 min |
 | `/api/forecast/rides/[rideId]` | GET | none | 30/min | 30 min |
 | `/api/calendar` | GET | none | 30/min | 1 h |
-| `/api/accuracy` | GET | none | none | 30 min |
-| `/api/accuracy/rides/[rideId]` | GET | none | none | 30 min |
+| `/api/accuracy` | GET | none | 30/min | 30 min |
+| `/api/accuracy/rides/[rideId]` | GET | none | 30/min | 30 min |
 | `/api/chat` | POST | none | 10/min | none (stream) |
-| `/api/live` | GET | none | none | 5 min |
+| `/api/live` | GET | none | 30/min | 5 min |
 | `/api/weather` | GET | none | 30/min | 1 h |
 | `/api/cron/sync-date-context` | GET | Bearer `CRON_SECRET` | none | none |
 | `/api/admin/date-context` | GET | Bearer `CRON_SECRET` | none | none |
@@ -75,7 +75,7 @@ All routes are Next.js App Router route handlers with no shared state between re
 
 **Query:** `?date=YYYY-MM-DD` (required), `?park=` (optional). **Returns:** `{ date, parkId, narration }`.
 
-Loads the same ML forecasts and crowd score as `/api/forecast` (or the historical fallback), then asks Groq (`narrateForecast`) for 2–3 sentences mentioning the crowd label, the five highest peak waits and one timing tip. `narration` is `null` when there is no data or when Groq fails; the failure is logged and the null response is still cached for 30 minutes.
+Loads the same day as `/api/forecast` through `resolveDayForecast` (ML, else historical, else nothing), then asks Groq (`narrateForecast`) for 2–3 sentences mentioning the crowd label, the five highest peak waits and one timing tip. `narration` is `null` when there is no data or when Groq fails; the failure is logged and the null response is still cached for 30 minutes.
 
 ### `/api/forecast/rides/[rideId]`: hourly ride forecast
 
@@ -144,20 +144,21 @@ Two aggregate queries over `DailyForecast` × `WaitTimeRecord`, across both park
 ```json
 {
   "date": "2026-07-04",
+  "park": 17,
   "messages": [{ "role": "user", "content": "Should I visit Saturday?" }]
 }
 ```
 
-`date` is optional (`YYYY-MM-DD`); it defaults to the current Disneyland park date. There are 1–50 messages, each with `role` `user` or `assistant` and 1–4000 characters of `content`.
+`date` is optional (`YYYY-MM-DD`); it defaults to the current park date. `park` is optional (`16` or `17`, a JSON number); it defaults to 16, as `?park` does on the GET routes, so a browser still running an older bundle keeps working. There are 1–50 messages, each with `role` `user` or `assistant` and 1–4000 characters of `content`.
 
 **Response:** a plain-text stream (`text/plain; charset=utf-8`). An upstream failure mid-stream errors the stream rather than closing it, so a truncated answer never looks complete.
 
 **Context injected** (`buildChatSystemPrompt` in `src/lib/groq.ts`):
 - the 10 longest current waits across both parks, explicitly marked as live now;
-- the selected date's Disneyland crowd score, its 10 highest-peak rides and its 10 lowest-average rides. The route has no `park` parameter, so date forecasts are always Disneyland's;
-- when no ML forecast exists, same-weekday historical per-ride averages and a `deriveCrowdScore` score instead.
+- the selected park's name;
+- that park's crowd score for the selected date, its 10 highest-peak rides and its 10 lowest-average rides, from `resolveDayForecast` (the same ML → historical policy as `/api/forecast`).
 
-The three data lookups run with `Promise.allSettled`, so a failed one leaves its part of the prompt empty instead of failing the chat. The assistant is instructed not to treat current waits as a future forecast.
+The live and forecast lookups run with `Promise.allSettled`. A failed lookup is logged and leaves its part of the prompt empty (the forecast reads as unavailable) instead of failing the chat. The assistant is instructed not to treat current waits as a future forecast.
 
 The route returns 503 when `GROQ_API_KEY` is unset. It checks config, then rate limit, then body, before any upstream call. A Groq error before streaming starts is unhandled and returns 500.
 
@@ -179,11 +180,11 @@ Takes no parameters, so one cache entry serves every visitor. **Returns:** `{ da
 
 **Auth:** `Authorization: Bearer $CRON_SECRET`. The route returns 500 when the secret is unset.
 
-Called monthly by `sync-date-context.yml`, or on demand. It runs `syncDateContext(365)` (`src/lib/date-context.ts`) for both parks:
+Called daily at 05:30 UTC by `sync-date-context.yml`, ahead of training, or on demand. It runs `syncDateContext(365)` (`src/lib/date-context.ts`) for both parks:
 - fetches ThemeParks.wiki park hours, Lightning Lane prices and ticketed events, and turns them into a tier (0–5);
 - fetches Open-Meteo weather for the first 16 days, with climatological normals beyond (a weather failure falls back to normals for every date);
 - computes holiday and school-break flags;
-- upserts `DateContext` (5 at a time), skipping dates whose tier was fetched in the last 24 h.
+- upserts `DateContext` (5 at a time), skipping dates whose tier was fetched in the last 12 h (`SYNC_FRESH_HOURS`), so every daily run refreshes every date while a same-day rerun skips them.
 
 **Returns:**
 ```json

@@ -1,9 +1,18 @@
-import { GET } from "@/app/api/accuracy/route";
+import { NextRequest } from "next/server";
+import { GET as getAccuracy } from "@/app/api/accuracy/route";
 import { prisma } from "@/lib/db";
+import { _resetRateLimits } from "@/lib/rate-limit";
+
+function GET(ip = "1.1.1.1") {
+  return getAccuracy(new NextRequest("http://localhost/api/accuracy", { headers: { "x-forwarded-for": ip } }));
+}
 
 const mockQueryRaw = prisma.$queryRaw as jest.Mock;
 
-beforeEach(() => jest.clearAllMocks());
+beforeEach(() => {
+  jest.clearAllMocks();
+  _resetRateLimits();
+});
 
 /**
  * The route issues two aggregate queries in parallel: summary, then per-ride.
@@ -148,5 +157,18 @@ describe("accuracy route — response shape", () => {
 
     await GET();
     expect(mockQueryRaw).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("accuracy route — rate limit", () => {
+  it("returns 429 without querying once a client exceeds 30 requests a minute", async () => {
+    mockQueryRaw.mockResolvedValue([]);
+    for (let i = 0; i < 30; i++) expect((await GET()).status).toBe(200);
+    mockQueryRaw.mockClear();
+
+    const res = await GET();
+    expect(res.status).toBe(429);
+    expect(mockQueryRaw).not.toHaveBeenCalled();
+    expect((await GET("2.2.2.2")).status).toBe(200);
   });
 });

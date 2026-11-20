@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getCrowdScoresForMonth } from "@/lib/forecast";
-import { rateLimitResponse } from "@/lib/rate-limit";
+import { rateLimitResponse, type RouteRateLimit } from "@/lib/rate-limit";
 import { cachedJson } from "@/lib/http";
 import { DISNEYLAND_PARK_ID, isParkId, type ParkId } from "@/lib/parks";
 
@@ -9,7 +9,7 @@ import { DISNEYLAND_PARK_ID, isParkId, type ParkId } from "@/lib/parks";
 const CACHE_SECONDS = 3600;
 
 /** Backstop against caller-selected cache-key enumeration. */
-const RATE_LIMIT = { limit: 30, windowMs: 60_000 };
+const RATE_LIMIT: RouteRateLimit = { bucket: "calendar", limit: 30, windowMs: 60_000 };
 
 const QuerySchema = z.object({
   year: z.coerce.number().int().min(2020).max(2030),

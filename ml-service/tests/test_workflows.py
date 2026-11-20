@@ -108,3 +108,24 @@ def test_production_jobs_install_runtime_requirements_only(workflow_name):
     runs = [s.get("run", "") for job in WORKFLOWS[workflow_name]["jobs"].values() for s in job.get("steps", [])]
     installs = [r for r in runs if "pip install" in r]
     assert installs and all("requirements.txt" in r and "requirements-dev" not in r for r in installs)
+
+
+def _daily_cron_minutes(workflow_name: str) -> int:
+    """Minutes past midnight UTC of a workflow's single daily schedule."""
+    schedules = _triggers(WORKFLOWS[workflow_name])["schedule"]
+    assert len(schedules) == 1, f"{workflow_name}: expected exactly one schedule"
+    minute, hour, day_of_month, month, day_of_week = schedules[0]["cron"].split()
+    assert (day_of_month, month, day_of_week) == ("*", "*", "*"), (
+        f"{workflow_name} must run every day, got {schedules[0]['cron']!r}"
+    )
+    return int(hour) * 60 + int(minute)
+
+
+def test_date_context_sync_runs_daily_before_training():
+    """train.py reads DateContext tier and weather as features. A sync that
+    runs less often than training, or after it, leaves forecasts built on
+    stale or climatological weather."""
+    sync = _daily_cron_minutes("sync-date-context.yml")
+    train = _daily_cron_minutes("train.yml")
+    # GitHub often starts scheduled runs late; keep a real gap between them.
+    assert train - sync >= 30, f"sync must start at least 30 min before train (sync={sync}, train={train})"

@@ -112,20 +112,22 @@ describe("clientKey", () => {
 });
 
 describe("rateLimitResponse", () => {
+  const ROUTE = { bucket: "route-a", ...CONFIG };
+
   function req(ip: string) {
     return new Request("http://localhost/api/x", { headers: { "x-forwarded-for": ip } });
   }
 
   it("returns null while the client is under its limit", () => {
     for (let i = 0; i < CONFIG.limit; i++) {
-      expect(rateLimitResponse(req("1.1.1.1"), CONFIG)).toBeNull();
+      expect(rateLimitResponse(req("1.1.1.1"), ROUTE)).toBeNull();
     }
   });
 
   it("returns a 429 with Retry-After and a JSON error once over the limit", async () => {
-    for (let i = 0; i < CONFIG.limit; i++) rateLimitResponse(req("1.1.1.1"), CONFIG);
+    for (let i = 0; i < CONFIG.limit; i++) rateLimitResponse(req("1.1.1.1"), ROUTE);
 
-    const res = rateLimitResponse(req("1.1.1.1"), CONFIG)!;
+    const res = rateLimitResponse(req("1.1.1.1"), ROUTE)!;
 
     expect(res.status).toBe(429);
     expect(Number(res.headers.get("Retry-After"))).toBeGreaterThanOrEqual(1);
@@ -133,9 +135,29 @@ describe("rateLimitResponse", () => {
   });
 
   it("counts each client separately", () => {
-    for (let i = 0; i < CONFIG.limit; i++) rateLimitResponse(req("1.1.1.1"), CONFIG);
+    for (let i = 0; i < CONFIG.limit; i++) rateLimitResponse(req("1.1.1.1"), ROUTE);
 
-    expect(rateLimitResponse(req("1.1.1.1"), CONFIG)).not.toBeNull();
-    expect(rateLimitResponse(req("2.2.2.2"), CONFIG)).toBeNull();
+    expect(rateLimitResponse(req("1.1.1.1"), ROUTE)).not.toBeNull();
+    expect(rateLimitResponse(req("2.2.2.2"), ROUTE)).toBeNull();
+  });
+
+  it("keeps each route's bucket separate for the same client", () => {
+    const otherRoute = { bucket: "route-b", ...CONFIG };
+    for (let i = 0; i < CONFIG.limit; i++) rateLimitResponse(req("1.1.1.1"), ROUTE);
+
+    expect(rateLimitResponse(req("1.1.1.1"), ROUTE)).not.toBeNull();
+    expect(rateLimitResponse(req("1.1.1.1"), otherRoute)).toBeNull();
+  });
+
+  it("lets two routes that share a bucket name share one quota", () => {
+    // The flip side of the test above: uniqueness of bucket names is what
+    // separates routes, which tests/api/route-guards.test.ts enforces.
+    const sameBucket = { bucket: "route-a", limit: 10, windowMs: 60_000 };
+    for (let i = 0; i < CONFIG.limit; i++) rateLimitResponse(req("1.1.1.1"), ROUTE);
+
+    for (let i = 0; i < 10 - CONFIG.limit; i++) {
+      expect(rateLimitResponse(req("1.1.1.1"), sameBucket)).toBeNull();
+    }
+    expect(rateLimitResponse(req("1.1.1.1"), sameBucket)).not.toBeNull();
   });
 });

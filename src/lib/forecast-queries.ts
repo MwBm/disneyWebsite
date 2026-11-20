@@ -1,7 +1,7 @@
 import { Prisma } from "@prisma/client";
 import { prisma } from "./db";
 import { PARK_TIME_ZONE, dateContextDate, normalizeParkDateKey, parkDateDow, parkDateRangeUtc } from "./park-time";
-import { DISNEYLAND_PARK_ID, type ParkId } from "./parks";
+import type { ParkId } from "./parks";
 
 /**
  * The SQL behind the forecast, calendar and crowd-score features. Every
@@ -46,7 +46,7 @@ export type RideForecastHour = {
 /** Per-ride average and peak predicted wait for one park date. */
 export async function getRideForecastsForDate(
   date: Date | string,
-  parkId: ParkId = DISNEYLAND_PARK_ID
+  parkId: ParkId
 ): Promise<RideDayForecast[]> {
   const projectionDate = dateContextDate(normalizeParkDateKey(date));
   const rows = await prisma.$queryRaw<RideDayForecast[]>(Prisma.sql`
@@ -76,7 +76,7 @@ export async function getRideForecastsForDate(
 export async function getRideForecastHoursForDate(
   date: Date | string,
   rideId: number,
-  parkId: ParkId = DISNEYLAND_PARK_ID
+  parkId: ParkId
 ): Promise<RideForecastHour[]> {
   const { start, endExclusive } = parkDateRangeUtc(date);
   const rows = await prisma.$queryRaw<RideForecastHour[]>(Prisma.sql`
@@ -101,7 +101,7 @@ export async function getRideForecastHoursForDate(
 export async function getDailyMlCrowdScores(
   start: Date,
   endExclusive: Date,
-  parkId: ParkId = DISNEYLAND_PARK_ID
+  parkId: ParkId
 ): Promise<Map<string, number>> {
   const projectionStart = dateContextDate(normalizeParkDateKey(start));
   const projectionEnd = dateContextDate(normalizeParkDateKey(endExclusive));
@@ -131,7 +131,7 @@ export async function getDailyMlCrowdScores(
  */
 export async function getHistoricalRideWaitsForDate(
   date: Date | string,
-  parkId: ParkId = DISNEYLAND_PARK_ID
+  parkId: ParkId
 ): Promise<HistoricalRideWaits[]> {
   const dow = parkDateDow(normalizeParkDateKey(date)); // 0=Sunday..6=Saturday
   const rows = await prisma.$queryRaw<HistoricalRideWaits[]>(Prisma.sql`
@@ -182,7 +182,7 @@ export async function getHistoricalRideWaitsForDate(
 export async function getHistoricalRideForecastHoursForDate(
   date: Date | string,
   rideId: number,
-  parkId: ParkId = DISNEYLAND_PARK_ID
+  parkId: ParkId
 ): Promise<RideForecastHour[]> {
   const dow = parkDateDow(normalizeParkDateKey(date));
   const rows = await prisma.$queryRaw<RideForecastHour[]>(Prisma.sql`
@@ -215,7 +215,7 @@ export async function getHistoricalRideForecastHoursForDate(
  */
 export async function getHistoricalDowMeanWaits(
   month: number,
-  parkId: ParkId = DISNEYLAND_PARK_ID
+  parkId: ParkId
 ): Promise<Map<number, number>> {
   const rows = await prisma.$queryRaw<{ dow: number; meanWait: number }[]>(Prisma.sql`
     SELECT

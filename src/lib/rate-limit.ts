@@ -90,9 +90,17 @@ export function _resetRateLimits(): void {
   hits.clear();
 }
 
+/**
+ * A route's limit. `bucket` names the counter the route's hits go into, so a
+ * client's hits on one route never use up another route's quota. Without it,
+ * a page load that warms five routes would leave a 10/min route only five
+ * requests. Give every route its own bucket name.
+ */
+export type RouteRateLimit = RateLimitConfig & { bucket: string };
+
 /** The 429 response for a client over `config`, or null when the request may proceed. */
-export function rateLimitResponse(req: Request, config: RateLimitConfig): NextResponse | null {
-  const result = checkRateLimit(clientKey(req), config);
+export function rateLimitResponse(req: Request, config: RouteRateLimit): NextResponse | null {
+  const result = checkRateLimit(`${config.bucket}:${clientKey(req)}`, config);
   if (result.allowed) return null;
   return NextResponse.json(
     { error: "Too many requests. Please slow down." },

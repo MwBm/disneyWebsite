@@ -58,15 +58,19 @@ Mocking `prisma.$queryRaw` from a route test does not work: every raw query goes
 | Chat system prompt, missing-key guard, narration prompt | `tests/lib/groq.test.ts` |
 | ThemeParks.wiki tiers, holiday + school-break calendar, `syncDateContext` | `tests/lib/date-context.test.ts` |
 | Park-local date/time conversion | `tests/lib/park-time.test.ts` |
-| Monthly crowd aggregation, per-date score, ML → historical resolution; stored Groq columns never change a score | `tests/lib/forecast.test.ts` |
+| Monthly crowd aggregation, per-date score, ML → historical resolution; `resolveDayForecast` fallback policy, park scoping and error propagation | `tests/lib/forecast.test.ts` |
 | Forecast query parameters + number coercion | `tests/lib/forecast-queries.test.ts` |
 | `DATABASE_URL` resolution and normalization | `tests/lib/database-url.test.ts` |
 | Accuracy table filter/sort | `tests/lib/accuracy-filters.test.ts` |
-| `/api/forecast`: ML, historical and unavailable paths, park scoping, staleness, validation, caching, 429 | `tests/api/forecast.test.ts` |
+| `/api/forecast`: response per source, park scoping and default, staleness, validation, caching | `tests/api/forecast.test.ts` |
+| `/api/forecast/narration`: park scoping, null narration without data or on Groq failure, validation | `tests/api/narration.test.ts` |
 | `/api/forecast/rides/[rideId]` | `tests/api/forecast-ride.test.ts` |
 | `/api/calendar` | `tests/api/calendar.test.ts` |
-| `/api/accuracy`: MAE, buckets, per-ride, BigInt coercion | `tests/api/accuracy.test.ts` |
-| `/api/chat`: selected trip date context | `tests/api/chat.test.ts` |
+| `/api/accuracy`: MAE, buckets, per-ride, BigInt coercion, 429 | `tests/api/accuracy.test.ts` |
+| `/api/accuracy/rides/[rideId]`: ordering, coercion, park/limit validation, 429 | `tests/api/accuracy-ride.test.ts` |
+| `/api/live`: response, 502s, 429 on cache-busting query strings | `tests/api/live.test.ts` |
+| Every API route is Bearer-guarded or rate-limited with a unique bucket | `tests/api/route-guards.test.ts` |
+| `/api/chat`: selected trip date and park context, park validation, degraded live/forecast lookups | `tests/api/chat.test.ts` |
 | Components: `AccuracyChart`, `ChatAssistant`, `ChatMarkdown`, `LoadingScreen`, `WaitTimesView`, and the startup-data warmup | `tests/components/*.test.tsx` |
 
 ---
@@ -196,6 +200,6 @@ python -m pytest tests/test_model.py -v
 - Seasonal overlays (e.g. Luigi's Honkin' Haul-O-Ween) are never imported
 
 ### `tests/test_exclusion_triggers.py`
-- Each exclusion trigger function's latest definition in `prisma/migrations/` lists the same ride IDs (and, for the named trigger, the same names) as `ride-config.json`; the legacy `Prediction` trigger's names are a subset
+- Each exclusion trigger function's latest definition in `prisma/migrations/` lists the same ride IDs (and, for the named trigger, the same names) as `ride-config.json`; the dropped legacy `Prediction` function is never re-created
 - The unnamed trigger never matches on `rideName`
 - The quote-aware SQL `IN (...)` parser handles `''`, commas and parentheses inside names

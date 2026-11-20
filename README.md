@@ -97,10 +97,10 @@ Browser
         ├── /api/forecast/narration     ← optional Groq planning tip, loaded after the numbers (10 req/min)
         ├── /api/forecast/rides/:id     ← hourly points for one ride's chart (30 req/min)
         ├── /api/calendar               ← monthly crowd scores: ML → same-weekday historical (30 req/min)
-        ├── /api/accuracy               ← DailyForecast × WaitTimeRecord, aggregated in SQL
-        ├── /api/accuracy/rides/:id     ← predicted vs actual points for one ride
-        ├── /api/chat                   ← Groq streaming + live and selected-date context (10 req/min)
-        ├── /api/live                   ← live wait times straight from queue-times.com (CDN-cached 5 min)
+        ├── /api/accuracy               ← DailyForecast × WaitTimeRecord, aggregated in SQL (30 req/min)
+        ├── /api/accuracy/rides/:id     ← predicted vs actual points for one ride (30 req/min)
+        ├── /api/chat                   ← Groq streaming + live and selected date/park context (10 req/min)
+        ├── /api/live                   ← live wait times straight from queue-times.com (CDN-cached 5 min, 30 req/min)
         ├── /api/weather                ← 16-day Anaheim forecast (CDN-cached 1 h)
         ├── /api/cron/sync-date-context ← DateContext: tier, holidays, weather (Bearer CRON_SECRET)
         └── /api/admin/date-context     ← DateContext inspection (Bearer CRON_SECRET)
@@ -125,7 +125,7 @@ GitHub Actions: archive.yml (Sundays 09:00 UTC)
         ├── WaitTimeRecord older than 30 days → HourlyWaitSummary (one statement, merges buckets)
         └── Retention: forecasts 35 days, projections 60 days, hourly 3 years, job log 90 days
 
-GitHub Actions: sync-date-context.yml (1st of each month, 10:00 UTC)
+GitHub Actions: sync-date-context.yml (daily 05:30 UTC, before train)
   └── GET /api/cron/sync-date-context
         ├── ThemeParks.wiki (park hours + Lightning Lane price → tier, both parks)
         └── Open-Meteo (16-day forecast), climatological normals beyond it

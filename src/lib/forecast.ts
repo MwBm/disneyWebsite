@@ -1,6 +1,12 @@
 import { prisma } from "./db";
-import { deriveCrowdScore } from "./crowd";
-import { getDailyMlCrowdScores, getHistoricalDowMeanWaits } from "./forecast-queries";
+import { deriveCrowdScore, HISTORICAL_FALLBACK_CONFIDENCE } from "./crowd";
+import {
+  getDailyMlCrowdScores,
+  getHistoricalDowMeanWaits,
+  getHistoricalRideWaitsForDate,
+  getRideForecastsForDate,
+  type RideDayForecast,
+} from "./forecast-queries";
 import {
   dateContextMonthRangeUtc,
   addParkDays,
@@ -10,7 +16,7 @@ import {
   parkDateRangeUtc,
   parkMonthRangeUtc,
 } from "./park-time";
-import { DISNEYLAND_PARK_ID, type ParkId } from "./parks";
+import type { ParkId } from "./parks";
 
 /**
  * Crowd-score logic. The SQL it depends on lives in ./forecast-queries, so
@@ -22,11 +28,55 @@ export const ML_FORECAST_DAYS = 30;
 /** Mean ML crowd score for one park date, or null when no forecast covers it. */
 export async function getCrowdScoreForDate(
   date: Date | string,
-  parkId: ParkId = DISNEYLAND_PARK_ID
+  parkId: ParkId
 ): Promise<number | null> {
   const { start, endExclusive } = parkDateRangeUtc(date);
   const scores = await getDailyMlCrowdScores(start, endExclusive, parkId);
   return scores.get(normalizeParkDateKey(date)) ?? null;
+}
+
+export type DayForecastSource = "ml" | "historical" | "unavailable";
+
+/** One park date's per-ride forecasts and crowd score, from whichever source has data. */
+export type DayForecast = {
+  forecasts: RideDayForecast[];
+  crowdScore: number | null;
+  source: DayForecastSource;
+};
+
+/**
+ * The single fallback policy for one park date, shared by the forecast,
+ * narration and chat routes:
+ *
+ * 1. ML: the nightly RideDayForecast projection, scored by ParkDayForecast.
+ * 2. Historical: same-weekday averages from HourlyWaitSummary, scored from the
+ *    mean of the rides' average waits, at HISTORICAL_FALLBACK_CONFIDENCE.
+ * 3. Unavailable: no rides and no score.
+ *
+ * The ML crowd score is returned as-is even when null: a projection without a
+ * park score is a pipeline fault to surface, not something to paper over with
+ * a historical score that disagrees with the rides beside it.
+ */
+export async function resolveDayForecast(date: Date | string, parkId: ParkId): Promise<DayForecast> {
+  const [mlRides, mlCrowdScore] = await Promise.all([
+    getRideForecastsForDate(date, parkId),
+    getCrowdScoreForDate(date, parkId),
+  ]);
+  if (mlRides.length > 0) {
+    return { forecasts: mlRides, crowdScore: mlCrowdScore, source: "ml" };
+  }
+
+  const historical = await getHistoricalRideWaitsForDate(date, parkId);
+  if (historical.length === 0) {
+    return { forecasts: [], crowdScore: null, source: "unavailable" };
+  }
+
+  const forecasts = historical.map((ride): RideDayForecast => ({
+    ...ride,
+    mlConfidence: HISTORICAL_FALLBACK_CONFIDENCE,
+  }));
+  const meanAvgWait = forecasts.reduce((sum, ride) => sum + ride.avgWait, 0) / forecasts.length;
+  return { forecasts, crowdScore: deriveCrowdScore(meanAvgWait), source: "historical" };
 }
 
 export type DayCrowdScore = {
@@ -56,7 +106,7 @@ export function resolveCrowdScore({
 export async function getCrowdScoresForMonth(
   year: number,
   month: number,
-  parkId: ParkId = DISNEYLAND_PARK_ID
+  parkId: ParkId
 ): Promise<DayCrowdScore[]> {
   const { start, endExclusive } = parkMonthRangeUtc(year, month);
   const dateContextRange = dateContextMonthRangeUtc(year, month);

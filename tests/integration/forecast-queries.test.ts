@@ -100,7 +100,7 @@ describeWithDatabase("forecast queries on Postgres", () => {
         ],
       });
 
-      const rides = await getRideForecastsForDate("2026-06-01");
+      const rides = await getRideForecastsForDate("2026-06-01", 16);
 
       expect(rides).toEqual([
         { rideId: 1, rideName: "Ride 1", landName: "Land", avgWait: 25, peakWait: 45, mlConfidence: 0.5 },
@@ -109,7 +109,7 @@ describeWithDatabase("forecast queries on Postgres", () => {
     });
 
     it("returns nothing for a day without forecasts", async () => {
-      expect(await getRideForecastsForDate("2026-06-01")).toEqual([]);
+      expect(await getRideForecastsForDate("2026-06-01", 16)).toEqual([]);
     });
   });
 
@@ -124,7 +124,7 @@ describeWithDatabase("forecast queries on Postgres", () => {
         ],
       });
 
-      expect(await getRideForecastHoursForDate("2026-06-01", 1)).toEqual([
+      expect(await getRideForecastHoursForDate("2026-06-01", 1, 16)).toEqual([
         { hour: 9, predictedWait: 30 },
         { hour: 10, predictedWait: 55 },
       ]);
@@ -140,11 +140,11 @@ describeWithDatabase("forecast queries on Postgres", () => {
         ],
       });
 
-      const scores = await getDailyMlCrowdScores(pacific("2026-06-01T00:00:00", -7), pacific("2026-06-03T00:00:00", -7));
+      const scores = await getDailyMlCrowdScores(pacific("2026-06-01T00:00:00", -7), pacific("2026-06-03T00:00:00", -7), 16);
 
       expect([...scores.entries()]).toEqual([["2026-06-01", 50], ["2026-06-02", 70]]);
-      expect(await getCrowdScoreForDate("2026-06-01")).toBe(50);
-      expect(await getCrowdScoreForDate("2026-06-03")).toBeNull();
+      expect(await getCrowdScoreForDate("2026-06-01", 16)).toBe(50);
+      expect(await getCrowdScoreForDate("2026-06-03", 16)).toBeNull();
     });
 
     it("returns one row per day however many source slots a month had", async () => {
@@ -154,7 +154,7 @@ describeWithDatabase("forecast queries on Postgres", () => {
       }
       await prisma.parkDayForecast.createMany({ data });
 
-      const scores = await getDailyMlCrowdScores(pacific("2026-06-01T00:00:00", -7), pacific("2026-07-01T00:00:00", -7));
+      const scores = await getDailyMlCrowdScores(pacific("2026-06-01T00:00:00", -7), pacific("2026-07-01T00:00:00", -7), 16);
       expect(data.length).toBe(30);
       expect(scores.size).toBe(30);
     });
@@ -178,7 +178,7 @@ describeWithDatabase("forecast queries on Postgres", () => {
         ],
       });
 
-      const [ride] = await getHistoricalRideWaitsForDate(tuesday);
+      const [ride] = await getHistoricalRideWaitsForDate(tuesday, 16);
 
       expect(ride).toEqual({ rideId: 1, rideName: "Ride 1", landName: "Land", avgWait: 35, peakWait: 50 });
     });
@@ -195,7 +195,7 @@ describeWithDatabase("forecast queries on Postgres", () => {
         ],
       });
 
-      const rides = await getHistoricalRideWaitsForDate(tuesday);
+      const rides = await getHistoricalRideWaitsForDate(tuesday, 16);
 
       expect(rides.map((r) => [r.rideId, r.rideName])).toEqual([[5, "New Name"], [6, "Ride 6"]]);
     });
@@ -211,7 +211,7 @@ describeWithDatabase("forecast queries on Postgres", () => {
         ],
       });
 
-      expect(await getHistoricalRideWaitsForDate(tuesday)).toEqual([
+      expect(await getHistoricalRideWaitsForDate(tuesday, 16)).toEqual([
         { rideId: 7, rideName: "Renamed", landName: "New Land", avgWait: 40, peakWait: 40 },
       ]);
     });
@@ -231,9 +231,9 @@ describeWithDatabase("forecast queries on Postgres", () => {
         ],
       });
 
-      expect((await getHistoricalRideWaitsForDate(tuesday)).map((r) => r.rideId)).toEqual([1]);
-      expect(await getHistoricalRideForecastHoursForDate(tuesday, 2)).toEqual([]);
-      expect(await getHistoricalRideForecastHoursForDate(tuesday, 3)).toEqual([]);
+      expect((await getHistoricalRideWaitsForDate(tuesday, 16)).map((r) => r.rideId)).toEqual([1]);
+      expect(await getHistoricalRideForecastHoursForDate(tuesday, 2, 16)).toEqual([]);
+      expect(await getHistoricalRideForecastHoursForDate(tuesday, 3, 16)).toEqual([]);
     });
 
     it("ignores raw WaitTimeRecord rows entirely", async () => {
@@ -245,7 +245,7 @@ describeWithDatabase("forecast queries on Postgres", () => {
         },
       });
 
-      expect(await getHistoricalRideWaitsForDate(tuesday)).toEqual([]);
+      expect(await getHistoricalRideWaitsForDate(tuesday, 16)).toEqual([]);
     });
   });
 
@@ -266,7 +266,7 @@ describeWithDatabase("forecast queries on Postgres", () => {
         ],
       });
 
-      expect(await getHistoricalRideForecastHoursForDate(tuesday, 1)).toEqual([
+      expect(await getHistoricalRideForecastHoursForDate(tuesday, 1, 16)).toEqual([
         { hour: 9, predictedWait: 30 },
         { hour: 10, predictedWait: 70 },
       ]);
@@ -290,7 +290,7 @@ describeWithDatabase("forecast queries on Postgres", () => {
       });
       const olderDow = new Date(`${olderSameMonth}T00:00:00Z`).getUTCDay();
 
-      const means = await getHistoricalDowMeanWaits(month);
+      const means = await getHistoricalDowMeanWaits(month, 16);
 
       if (olderDow === 1) {
         expect(means.get(1)).toBe(50); // (60×2 + 30×1) / 3
@@ -330,10 +330,10 @@ describeWithDatabase("forecast queries on Postgres", () => {
         data: { id: "p-calendar", parkId: 16, date: projectionDate("2026-06-15"), crowdScore: 45 },
       });
       await prisma.dateContext.create({
-        data: { date: new Date("2026-06-15T00:00:00Z"), groqAdjustment: 6, tier: 2 },
+        data: { date: new Date("2026-06-15T00:00:00Z"), tier: 2 },
       });
 
-      const days = await getCrowdScoresForMonth(2026, 6);
+      const days = await getCrowdScoresForMonth(2026, 6, 16);
 
       expect(days).toHaveLength(30);
       expect(days.find((d) => d.date === "2026-06-15")).toMatchObject({ source: "ml", crowdScore: 45, tier: 2 });

@@ -3,7 +3,7 @@ import { prisma } from "@/lib/db";
 export const describeWithDatabase = process.env.TEST_DATABASE_URL ? describe : describe.skip;
 
 const APP_TABLES = [
-  "WaitTimeRecord", "DailyForecast", "HourlyWaitSummary", "CollectRun", "Prediction", "DateContext",
+  "WaitTimeRecord", "DailyForecast", "HourlyWaitSummary", "CollectRun", "DateContext",
   "RideCatalog", "ModelRun", "ParkDayForecast", "RideDayForecast", "ForecastEvaluation",
 ];
 

@@ -1,4 +1,4 @@
-import { syncDateContext } from "@/lib/date-context";
+import { SYNC_FRESH_HOURS, syncDateContext } from "@/lib/date-context";
 import { fetchDateSchedule } from "@/lib/park-schedule";
 import { isHolidayDate, isSchoolBreakDate } from "@/lib/calendar";
 import { prisma } from "@/lib/db";
@@ -248,7 +248,7 @@ describe("isSchoolBreakDate", () => {
 describe("syncDateContext", () => {
   beforeEach(() => jest.clearAllMocks());
 
-  it("skips all dates when all are fresh (fetched within 24h)", async () => {
+  it("skips all dates when all are fresh (fetched within SYNC_FRESH_HOURS)", async () => {
     const now = new Date();
     mockDateContextFindMany.mockResolvedValue([
       { parkId: 16, date: new Date(now.toISOString().slice(0, 10)) },
@@ -266,6 +266,23 @@ describe("syncDateContext", () => {
     const result = await syncDateContext(1);
     expect(result.synced).toBe(0);
     expect(mockDateContextUpsert).not.toHaveBeenCalled();
+  });
+
+  it("treats rows as fresh for 12 hours, so every daily run refreshes them", async () => {
+    // A 24 h window plus GitHub's variable schedule delay would skip a row
+    // synced 23.5 h ago on the next daily run.
+    expect(SYNC_FRESH_HOURS).toBe(12);
+    mockDateContextFindMany.mockResolvedValue([]);
+    mockFetch(makeScheduleResponse([]));
+
+    const before = Date.now();
+    await syncDateContext(1);
+    const after = Date.now();
+
+    const gte: Date = mockDateContextFindMany.mock.calls[0][0].where.tierFetchedAt.gte;
+    const hoursAgo = 12 * 60 * 60 * 1000;
+    expect(gte.getTime()).toBeGreaterThanOrEqual(before - hoursAgo);
+    expect(gte.getTime()).toBeLessThanOrEqual(after - hoursAgo);
   });
 
   it("syncs stale dates", async () => {

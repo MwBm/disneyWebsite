@@ -19,7 +19,7 @@ import psycopg
 import pytest
 
 APP_TABLES = (
-    "WaitTimeRecord", "DailyForecast", "HourlyWaitSummary", "CollectRun", "Prediction", "DateContext",
+    "WaitTimeRecord", "DailyForecast", "HourlyWaitSummary", "CollectRun", "DateContext",
     "RideCatalog", "ModelRun", "ParkDayForecast", "RideDayForecast", "ForecastEvaluation",
 )
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}

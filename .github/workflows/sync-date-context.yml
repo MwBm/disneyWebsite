@@ -2,8 +2,12 @@ name: Sync Date Context
 
 on:
   schedule:
-    # 1st of each month at 10:00 UTC
-    - cron: "0 10 1 * *"
+    # Daily at 05:30 UTC, ahead of train.yml (06:17 UTC), so each nightly
+    # training run reads tier and weather refreshed that day. The 16-day
+    # Open-Meteo forecast and ticket tiers both change daily; a monthly sync
+    # left most forecast days on climatological normals.
+    # ml-service/tests/test_workflows.py pins this ordering.
+    - cron: "30 5 * * *"
   workflow_dispatch:
 
 jobs:

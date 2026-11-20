@@ -2,6 +2,7 @@ import { buildChatSystemPrompt } from "@/lib/groq";
 describe("buildChatSystemPrompt", () => {
   it("separates a selected future-date forecast from live waits", () => {
     const prompt = buildChatSystemPrompt({
+      parkName: "Disneyland",
       now: new Date("2026-06-02T03:30:00.000Z"),
       visitDate: "2026-07-04",
       crowdScore: 82,
@@ -14,7 +15,8 @@ describe("buildChatSystemPrompt", () => {
     expect(prompt).toContain("ML predictions for the selected date");
     expect(prompt).toContain("Space Mountain (Tomorrowland): avg ~45 min, peak ~75 min");
     expect(prompt).toContain("Selected-date lowest-wait ride forecasts:");
-    expect(prompt).toContain("Current top wait times (these are live now, not a prediction for the selected date)");
+    expect(prompt).toContain("Current top wait times across both parks (these are live now, not a prediction for the selected date)");
+    expect(prompt).toContain("Selected park: Disneyland");
     expect(prompt).toContain("Reply style:");
     // 03:30 UTC is still June 1 in Anaheim.
     expect(prompt).toContain("Current park date/time (America/Los_Angeles): Monday, June 1, 2026");

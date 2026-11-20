@@ -9,7 +9,7 @@
 | `WaitTimesView` → `DisneyDatePicker`, `ParkPicker`, `RideForecastChart` | `/wait-times` |
 | `ParkPicker` | `/calendar` |
 | `AccuracyChart` | `/accuracy` |
-| `ChatAssistant` → `DisneyDatePicker`, `ChatMarkdown` | `/chat` |
+| `ChatAssistant` → `DisneyDatePicker`, `ParkPicker`, `ChatMarkdown` | `/chat` |
 | `PageHeader` | `/wait-times`, `/calendar`, `/accuracy`, `/chat` |
 
 Pages that fetch on load first check `getStartupData(url)` (`src/lib/startup-data.ts`), which the loading screen warms.
@@ -66,8 +66,8 @@ A Recharts `LineChart` of predicted (dashed) vs. actual wait for one ride. It fe
 ## `ChatAssistant.tsx`
 
 A client component: the streaming chat UI.
-- A `DisneyDatePicker` sets the visit date sent with each message
-- POSTs the message history and date to `/api/chat` and replaces the assistant bubble with the accumulated stream text as chunks arrive, rendered through `ChatMarkdown`
+- A `DisneyDatePicker` and a `ParkPicker` (default Disneyland) set the visit date and park sent with each message
+- POSTs the message history, date and park to `/api/chat` and replaces the assistant bubble with the accumulated stream text as chunks arrive, rendered through `ChatMarkdown`
 - The input is disabled while a reply streams; the send button is also disabled when the input is empty
 - Shows an error message on failure; an aborted request is ignored
 - Exports `SUGGESTIONS` and a `ChatAssistantHandle` ref (`{ send(text) }`), so the chat page can send a suggested prompt

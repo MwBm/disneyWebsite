@@ -22,16 +22,16 @@ Every aggregate happens in Postgres, because each returned row counts against th
 
 | Export | Returns |
 |---|---|
-Every query takes an optional `parkId` (default 16, Disneyland).
+Every query takes a **required** `parkId`. There is no default, so a caller that forgets the park is a type error, not a silent Disneyland lookup.
 
 | Export | Returns |
 |---|---|
-| `getRideForecastsForDate(date, parkId?)` | `RideDayForecast[]`: one per active ride from the `RideDayForecast` projection, with names from `RideCatalog` |
-| `getRideForecastHoursForDate(date, rideId, parkId?)` | `RideForecastHour[]`: `DailyForecast` slots averaged into one point per Pacific hour |
-| `getDailyMlCrowdScores(start, endExclusive, parkId?)` | `Map<"YYYY-MM-DD", score>` from `ParkDayForecast` |
-| `getHistoricalRideWaitsForDate(date, parkId?)` | `HistoricalRideWaits[]`: per-ride average and peak of typical open hourly waits on that weekday, last 2 years of `HourlyWaitSummary`, from 08:00, active rides only; each name comes from a `LATERAL` probe on the `(rideId, date, hour)` index |
-| `getHistoricalRideForecastHoursForDate(date, rideId, parkId?)` | `RideForecastHour[]`: same-weekday historical hourly points for a selected ride when ML data is absent |
-| `getHistoricalDowMeanWaits(month, parkId?)` | `Map<dow, meanWait>` for the month over 3 years, last year weighted 2× |
+| `getRideForecastsForDate(date, parkId)` | `RideDayForecast[]`: one per active ride from the `RideDayForecast` projection, with names from `RideCatalog` |
+| `getRideForecastHoursForDate(date, rideId, parkId)` | `RideForecastHour[]`: `DailyForecast` slots averaged into one point per Pacific hour |
+| `getDailyMlCrowdScores(start, endExclusive, parkId)` | `Map<"YYYY-MM-DD", score>` from `ParkDayForecast` |
+| `getHistoricalRideWaitsForDate(date, parkId)` | `HistoricalRideWaits[]`: per-ride average and peak of typical open hourly waits on that weekday, last 2 years of `HourlyWaitSummary`, from 08:00, active rides only; each name comes from a `LATERAL` probe on the `(rideId, date, hour)` index |
+| `getHistoricalRideForecastHoursForDate(date, rideId, parkId)` | `RideForecastHour[]`: same-weekday historical hourly points for a selected ride when ML data is absent |
+| `getHistoricalDowMeanWaits(month, parkId)` | `Map<dow, meanWait>` for the month over 3 years, last year weighted 2× |
 | `getRecentCollectRuns(limit = 3)` | Newest `CollectRun` rows with `job = 'collect'` |
 | `FORECAST_FIRST_LOCAL_HOUR` | `8`: must match `PARK_CLOSED_LOCAL_HOURS` in `ml-service/pipeline.py` (a pytest checks) |
 | `HISTORICAL_LOOKBACK_YEARS` | `2` |
@@ -41,8 +41,9 @@ Every query takes an optional `parkId` (default 16, Disneyland).
 
 | Export | Returns |
 |---|---|
-| `getCrowdScoreForDate(date, parkId?)` | The park date's ML crowd score (`ParkDayForecast`), or null |
-| `getCrowdScoresForMonth(year, month, parkId?)` | `DayCrowdScore[]` for every day of the month, used by the calendar |
+| `resolveDayForecast(date, parkId)` | `DayForecast` `{ forecasts, crowdScore, source }` for one park date: the ML projection with its ML score (kept even when null), else same-weekday historical rides at confidence 0.25 scored from their mean average wait, else `"unavailable"`. The one fallback policy behind `/api/forecast`, `/api/forecast/narration` and `/api/chat`. Query errors propagate |
+| `getCrowdScoreForDate(date, parkId)` | The park date's ML crowd score (`ParkDayForecast`), or null |
+| `getCrowdScoresForMonth(year, month, parkId)` | `DayCrowdScore[]` for every day of the month, used by the calendar |
 | `resolveCrowdScore({ mlScore, historicalScore, isBeyondWindow })` | Best available score: ML → historical (inside the window only); `"unavailable"` beyond the window, `null` source when neither exists |
 | `ML_FORECAST_DAYS` | `30` |
 | `DayCrowdScore` | `{ date, crowdScore, source, tier, specialEvent, isHoliday }`, where `source` is `"ml" \| "historical" \| "unavailable" \| null`. The calendar page imports this type rather than redeclaring it |
@@ -89,11 +90,9 @@ Groq is used only for the optional narration and the chat assistant. It never ch
 
 | Export | Purpose |
 |---|---|
-| `syncDateContext(days)` | For both parks: schedule, tier, weather and holiday/break flags → upsert `DateContext`; skips dates whose tier was fetched in the last 24 h. Returns `{ synced, skipped }` |
+| `syncDateContext(days)` | For both parks: schedule, tier, weather and holiday/break flags → upsert `DateContext`; skips dates whose tier was fetched in the last `SYNC_FRESH_HOURS` (12 h). Returns `{ synced, skipped }` |
 
 Upserts run at most 5 at a time through `mapWithConcurrency`, and one failed date doesn't stop the rest. Weather comes from `fetchWeatherForecast` for the first 16 days and `climatologicalWeather` beyond; a forecast failure falls back to normals.
-
-The `DateContext` columns `groqDowEstimate`, `groqAdjustment`, `groqReasoning` and `groqAdjustedAt` still exist in the schema but nothing reads or writes them (see [runbook-database.md](runbook-database.md#datecontext)).
 
 ## `park-schedule.ts`: ThemeParks.wiki schedule
 
@@ -167,11 +166,11 @@ if (denied) return denied;
 
 ## `rate-limit.ts`: rate limiting
 
-An in-memory sliding window, kept per serverless instance, so limits are best-effort.
+An in-memory sliding window, kept per serverless instance, so limits are best-effort. Each route passes a `RouteRateLimit` `{ bucket, limit, windowMs }`; hits are counted per `bucket:client`, so routes never share a quota.
 
 | Export | Purpose |
 |---|---|
-| `rateLimitResponse(req, config)` | 429 `NextResponse` with `Retry-After`, or null |
+| `rateLimitResponse(req, routeLimit)` | 429 `NextResponse` with `Retry-After`, or null |
 | `checkRateLimit(key, config)` | `{ allowed, remaining, retryAfterSeconds }` |
 | `clientKey(req)` | Leftmost `x-forwarded-for`, else `x-real-ip`, else one shared `"unknown"` bucket |
 

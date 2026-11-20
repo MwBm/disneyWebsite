@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { fetchWeatherForecast, FORECAST_HORIZON_DAYS } from "@/lib/weather";
-import { rateLimitResponse } from "@/lib/rate-limit";
+import { rateLimitResponse, type RouteRateLimit } from "@/lib/rate-limit";
 import { cachedJson } from "@/lib/http";
 import { addParkDays, parkDateKey } from "@/lib/park-time";
 
@@ -11,7 +11,7 @@ import { addParkDays, parkDateKey } from "@/lib/park-time";
  * every visitor, and no way to enumerate ranges to force upstream calls.
  */
 const CACHE_SECONDS = 3600;
-const RATE_LIMIT = { limit: 30, windowMs: 60_000 };
+const RATE_LIMIT: RouteRateLimit = { bucket: "weather", limit: 30, windowMs: 60_000 };
 
 export async function GET(req: NextRequest) {
   const limited = rateLimitResponse(req, RATE_LIMIT);

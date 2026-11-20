@@ -11,6 +11,15 @@ import { addParkDays, dateContextDate, parkDateKey } from "./park-time";
  */
 const SYNC_CONCURRENCY = 5;
 
+/**
+ * A row refreshed within this many hours is skipped. sync-date-context.yml
+ * runs daily, and GitHub starts scheduled runs late by a varying amount, so a
+ * 24 h window would skip a row synced 23.5 h earlier and leave it two days
+ * old. 12 h refreshes every row on every daily run while still letting a
+ * same-day manual rerun skip work already done.
+ */
+export const SYNC_FRESH_HOURS = 12;
+
 // All date arithmetic uses UTC so results are timezone-independent.
 // DateContext dates are stored as midnight UTC; getDate()/getMonth() would
 // return the previous calendar day in negative-offset timezones.
@@ -19,7 +28,7 @@ export async function syncDateContext(
   days = 90
 ): Promise<{ synced: number; skipped: number }> {
   const now = new Date();
-  const staleThreshold = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+  const staleThreshold = new Date(now.getTime() - SYNC_FRESH_HOURS * 60 * 60 * 1000);
   const startDate = parkDateKey(now);
   const endDate = addParkDays(startDate, days);
 

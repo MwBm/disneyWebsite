@@ -2,17 +2,16 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import Groq from "groq-sdk";
 import { fetchLiveRides } from "@/lib/queue-times";
-import { getCrowdScoreForDate } from "@/lib/forecast";
-import { deriveCrowdScore } from "@/lib/crowd";
-import { buildChatSystemPrompt, type ChatForecast, type ChatForecastSource } from "@/lib/groq";
-import { rateLimitResponse } from "@/lib/rate-limit";
+import { resolveDayForecast, type DayForecast } from "@/lib/forecast";
+import { buildChatSystemPrompt } from "@/lib/groq";
+import { rateLimitResponse, type RouteRateLimit } from "@/lib/rate-limit";
 import { GROQ_CHAT_MODEL } from "@/lib/groq-models";
-import { getHistoricalRideWaitsForDate, getRideForecastsForDate } from "@/lib/forecast-queries";
 import { parkDateKey } from "@/lib/park-time";
+import { DISNEYLAND_PARK_ID, isParkId, PARK_LABELS, type ParkId } from "@/lib/parks";
 import { isValid, parseISO } from "date-fns";
 
 /** This route spends money on every request, so it is metered per client. */
-const RATE_LIMIT = { limit: 10, windowMs: 60_000 };
+const RATE_LIMIT: RouteRateLimit = { bucket: "chat", limit: 10, windowMs: 60_000 };
 
 function getGroqClient() {
   const apiKey = process.env.GROQ_API_KEY;
@@ -36,7 +35,13 @@ const BodySchema = z.object({
     .regex(/^\d{4}-\d{2}-\d{2}$/)
     .refine((v) => isValid(parseISO(v)), { message: "Invalid date" })
     .optional(),
+  // Optional so a browser still running the previous bundle keeps working;
+  // it defaults the same way every GET route defaults a missing ?park.
+  park: z.number().int().refine(isParkId, { message: "Invalid park" }).optional(),
 });
+
+/** Chat still answers from live waits when the forecast lookup fails. */
+const UNAVAILABLE_DAY: DayForecast = { forecasts: [], crowdScore: null, source: "unavailable" };
 
 export async function POST(req: NextRequest) {
   // Cheapest rejections first: config, then quota, then payload shape — none of
@@ -63,39 +68,28 @@ export async function POST(req: NextRequest) {
 
   const now = new Date();
   const visitDate = parsed.data.date ?? parkDateKey(now);
-  const [liveRides, crowdScore, mlForecasts] = await Promise.allSettled([
+  const parkId = (parsed.data.park ?? DISNEYLAND_PARK_ID) as ParkId;
+  const [liveRides, dayForecast] = await Promise.allSettled([
     fetchLiveRides(),
-    getCrowdScoreForDate(visitDate),
-    getRideForecastsForDate(visitDate),
+    resolveDayForecast(visitDate, parkId),
   ]);
 
-  const rides = liveRides.status === "fulfilled" ? liveRides.value : [];
-  let forecasts: ChatForecast[] =
-    mlForecasts.status === "fulfilled" ? mlForecasts.value : [];
-  let forecastSource: ChatForecastSource = forecasts.length > 0 ? "ml" : "unavailable";
-  let score = crowdScore.status === "fulfilled" ? crowdScore.value : null;
-
-  if (forecasts.length === 0) {
-    try {
-      forecasts = await getHistoricalRideWaitsForDate(visitDate);
-      if (forecasts.length > 0) {
-        forecastSource = "historical";
-        score = deriveCrowdScore(
-          forecasts.reduce((sum, ride) => sum + ride.avgWait, 0) / forecasts.length
-        );
-      }
-    } catch (err) {
-      console.error("chat historical forecast lookup failed", err);
-    }
+  if (liveRides.status === "rejected") {
+    console.error("chat live wait lookup failed", liveRides.reason);
   }
+  if (dayForecast.status === "rejected") {
+    console.error("chat forecast lookup failed", dayForecast.reason);
+  }
+  const day = dayForecast.status === "fulfilled" ? dayForecast.value : UNAVAILABLE_DAY;
 
   const systemPrompt = buildChatSystemPrompt({
-    liveWaits: rides,
-    crowdScore: score,
+    liveWaits: liveRides.status === "fulfilled" ? liveRides.value : [],
+    crowdScore: day.crowdScore,
     now,
+    parkName: PARK_LABELS[parkId],
     visitDate,
-    visitForecasts: forecasts,
-    visitForecastSource: forecastSource,
+    visitForecasts: day.forecasts,
+    visitForecastSource: day.source,
   });
   const groq = getGroqClient();
 

@@ -89,17 +89,13 @@ Per-date signals per park: Disney demand tier, holiday and school-break flags an
 | `isHoliday` | Boolean | US/CA holiday |
 | `isSchoolBreak` | Boolean | SoCal school break |
 | `specialEvent` | String? | ticketed event name (e.g. "Oogie Boogie Bash") |
-| `tierFetchedAt` | DateTime? | re-fetched after 24 h |
+| `tierFetchedAt` | DateTime? | re-fetched after 12 h (`SYNC_FRESH_HOURS`) by the daily sync |
 | `tierSource` | String? | `"themeparks-wiki"` |
 | `tempHigh` | Float? | °F, Open-Meteo forecast or climatological normal |
 | `tempLow` | Float? | °F |
 | `precipMm` | Float? | mm |
 | `isRainy` | Boolean? | `precipMm ≥ 2.5` |
 | `weatherFetchedAt` | DateTime? | |
-| `groqDowEstimate`, `groqAdjustment`, `groqReasoning`, `groqAdjustedAt` | | **Unused.** Left from a removed Groq crowd adjuster; nothing reads or writes them. Dropping them needs a migration |
-
-### `Prediction`
-**Unused**: not read or written by any current code. Accuracy is computed by joining `DailyForecast` to `WaitTimeRecord`. Dropping it needs a migration.
 
 ### `CollectRun`
 One row per ml-service job run.
@@ -126,9 +122,9 @@ One row per ml-service job run.
 
 Shows, walkthroughs, meet-and-greets and seasonal overlays are excluded by ID and by name in `src/lib/ride-config.json`, which both the website and the Python jobs read. Migration `20261108000000_exclude_non_ride_attractions` deleted their existing rows from every table, and `20261108001000_purge_shared_seasonal_projection_history` removed projection history for four IDs that seasonal overlays share with normal rides. `20261108003000_purge_misclassified_dca_attractions` repeats the DCA purge without a `parkId` filter, because some historic DCA rows had been stamped `parkId = 16`.
 
-Migration `20261108002000_prevent_excluded_attraction_reinsertion` adds `BEFORE INSERT OR UPDATE` triggers on `WaitTimeRecord`, `DailyForecast`, `HourlyWaitSummary`, `RideCatalog`, `RideDayForecast`, `ForecastEvaluation` and `Prediction` that silently skip an excluded row (`RETURN NULL`) and keep the rest of the batch.
+Migration `20261108002000_prevent_excluded_attraction_reinsertion` adds `BEFORE INSERT OR UPDATE` triggers on `WaitTimeRecord`, `DailyForecast`, `HourlyWaitSummary`, `RideCatalog`, `RideDayForecast` and `ForecastEvaluation` (and the since-dropped `Prediction`) that silently skip an excluded row (`RETURN NULL`) and keep the rest of the batch.
 
-**The trigger functions hardcode their own copy of the exclusion list.** Adding an exclusion to `ride-config.json` stops new collection, but the database keeps accepting the attraction until a new migration re-creates the trigger functions (`CREATE OR REPLACE FUNCTION`) with the new list. `ml-service/tests/test_exclusion_triggers.py` compares each function's latest definition with `ride-config.json` and fails CI on any drift. The legacy `Prediction` guard is the exception for names: it lists only seasonal overlays that share an ID with a normal ride, so the test only checks that its names are a subset.
+**The trigger functions hardcode their own copy of the exclusion list.** Adding an exclusion to `ride-config.json` stops new collection, but the database keeps accepting the attraction until a new migration re-creates the trigger functions (`CREATE OR REPLACE FUNCTION`) with the new list. `ml-service/tests/test_exclusion_triggers.py` compares each function's latest definition with `ride-config.json` and fails CI on any drift. Migration `20261119000000_drop_unused_groq_and_prediction` dropped the legacy `Prediction` table, its `skip_excluded_legacy_prediction` function and the unused `DateContext` `groq*` columns; the test also fails if a later migration re-creates that function.
 
 ---
 

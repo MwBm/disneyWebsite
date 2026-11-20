@@ -94,7 +94,7 @@ def test_config_covers_both_parks():
 
 @pytest.mark.parametrize(
     "function",
-    ["skip_excluded_named_attraction", "skip_excluded_unnamed_attraction", "skip_excluded_legacy_prediction"],
+    ["skip_excluded_named_attraction", "skip_excluded_unnamed_attraction"],
 )
 def test_trigger_ids_match_config(function):
     ids = {int(i) for i in _all_items(_latest_function_body(function), ID_MARKER)}
@@ -110,13 +110,21 @@ def test_named_trigger_names_match_config():
     assert sorted(CONFIG_NAMES - names) == [], "ride-config.json excludes names the trigger does not"
 
 
-def test_legacy_trigger_names_are_all_configured_exclusions():
-    # The legacy Prediction guard matches by name only for seasonal overlays
-    # that reuse a normal ride's ID; every other attraction is caught by ID.
-    names = _all_items(_latest_function_body("skip_excluded_legacy_prediction"), NAME_MARKER)
-
-    assert names, "legacy trigger lost its seasonal-overlay names"
-    assert sorted(names - CONFIG_NAMES) == [], "trigger excludes names ride-config.json does not"
+def test_legacy_prediction_trigger_function_is_dropped():
+    # 20261119000000_drop_unused_groq_and_prediction dropped the Prediction
+    # table, and with it the only user of this function. A later migration
+    # that re-creates the function would bring back an unchecked exclusion list.
+    header = 'CREATE OR REPLACE FUNCTION "skip_excluded_legacy_prediction"'
+    drop = 'DROP FUNCTION IF EXISTS "skip_excluded_legacy_prediction"()'
+    last_create = last_drop = None
+    for path in sorted(MIGRATIONS_DIR.glob("*/migration.sql")):
+        sql = path.read_text()
+        if header in sql:
+            last_create = path.parent.name
+        if drop in sql:
+            last_drop = path.parent.name
+    assert last_drop is not None, "no migration drops skip_excluded_legacy_prediction"
+    assert last_create is None or last_create < last_drop, "the legacy function was re-created after its drop"
 
 
 def test_unnamed_trigger_never_matches_on_name():

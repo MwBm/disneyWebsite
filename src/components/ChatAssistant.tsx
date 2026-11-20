@@ -3,7 +3,9 @@
 import { useState, useRef, useEffect, useCallback, forwardRef, useImperativeHandle } from "react";
 import DisneyDatePicker from "./DisneyDatePicker";
 import ChatMarkdown from "./ChatMarkdown";
+import ParkPicker from "./ParkPicker";
 import { parkDateKey } from "@/lib/park-time";
+import { DISNEYLAND_PARK_ID, type ParkId } from "@/lib/parks";
 
 type Message = { role: "user" | "assistant"; content: string };
 
@@ -22,6 +24,7 @@ const ChatAssistant = forwardRef<ChatAssistantHandle, Record<never, never>>(
     const [input, setInput] = useState("");
     const [streaming, setStreaming] = useState(false);
     const [visitDate, setVisitDate] = useState(() => parkDateKey(new Date()));
+    const [parkId, setParkId] = useState<ParkId>(DISNEYLAND_PARK_ID);
     const bottomRef = useRef<HTMLDivElement>(null);
     const abortRef = useRef<AbortController | null>(null);
 
@@ -53,7 +56,7 @@ const ChatAssistant = forwardRef<ChatAssistantHandle, Record<never, never>>(
         const res = await fetch("/api/chat", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ messages: nextMessages, date: visitDate }),
+          body: JSON.stringify({ messages: nextMessages, date: visitDate, park: parkId }),
           signal: controller.signal,
         });
 
@@ -86,7 +89,7 @@ const ChatAssistant = forwardRef<ChatAssistantHandle, Record<never, never>>(
       } finally {
         setStreaming(false);
       }
-    }, [messages, streaming, visitDate]);
+    }, [messages, streaming, visitDate, parkId]);
 
     useImperativeHandle(ref, () => ({ send: sendMessage }), [sendMessage]);
 
@@ -97,8 +100,9 @@ const ChatAssistant = forwardRef<ChatAssistantHandle, Record<never, never>>(
 
     return (
       <div className="panel flex min-h-[400px] flex-1 flex-col overflow-hidden">
-        <div className="border-b border-space-700 bg-cream-100 px-4 py-3">
+        <div className="flex flex-wrap items-end gap-3 border-b border-space-700 bg-cream-100 px-4 py-3">
           <DisneyDatePicker value={visitDate} onChange={setVisitDate} label="Plan for date" />
+          <ParkPicker value={parkId} onChange={setParkId} />
         </div>
         <div className="flex flex-1 flex-col gap-5 overflow-y-auto p-4 sm:p-6">
           {messages.length === 0 && (
