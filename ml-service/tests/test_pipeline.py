@@ -448,11 +448,12 @@ def test_the_model_run_records_phase_timings(fake_db):
     assert write.params[0] == "write" and write.params[1] >= 0 and write.params[2] == run.params[0]
 
 
-def test_the_model_run_is_labelled_with_the_p3_versions(fake_db):
+def test_the_model_run_is_labelled_with_the_current_versions(fake_db):
+    """A feature change must bump both, so recorded runs of the old model stay comparable."""
     conn, _ = _run(fake_db)
     run = [s for s in conn.statements if 'INSERT INTO "ModelRun"' in s.sql][0]
     assert run.params[1:3] == (pipeline.MODEL_VERSION, pipeline.FEATURE_VERSION)
-    assert pipeline.MODEL_VERSION == "xgboost-per-ride-v3"
+    assert (pipeline.MODEL_VERSION, pipeline.FEATURE_VERSION) == ("xgboost-per-ride-v4", "issue-date-hourly-v4")
 
 
 def test_training_weather_is_observed_and_reads_only_up_to_the_issue_date(fake_db):

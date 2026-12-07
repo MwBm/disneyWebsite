@@ -89,8 +89,6 @@ FEATURE_NAMES: list[str] = [
     "tier", "has_special_event", "is_holiday", "is_school_break",
     # Weather
     "temp_high", "temp_range", "is_rainy", "precip_mm", "is_extreme_heat",
-    # Interaction terms
-    "hour_x_weekday", "hour_x_weekend", "month_x_weekday", "month_x_school_break",
     # Issue-date features
     "horizon_days", "same_weekday_1", "same_weekday_2", "recent_mean_7d", "recent_std_7d", "seasonal_naive",
 ]
@@ -356,10 +354,6 @@ def _chunk_matrix(grid: WaitGrid, rows: IssueRows, context_for: ContextFor) -> n
         lambda i: context_values(context_for(int(park[i]), grid.day(rows.target_day[i]), grid.day(rows.issue_day[i]))),
         CONTEXT_NAMES,
     ))
-    columns["hour_x_weekday"] = columns["hour"] * columns["weekday"]
-    columns["hour_x_weekend"] = columns["hour"] * columns["is_weekend"]
-    columns["month_x_weekday"] = columns["month"] * columns["weekday"]
-    columns["month_x_school_break"] = columns["month"] * columns["is_school_break"]
     columns.update(issue_lag_features(grid, rows))
 
     matrix = np.empty((n, len(FEATURE_NAMES)), dtype=np.float32)

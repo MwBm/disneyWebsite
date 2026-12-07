@@ -56,10 +56,12 @@ from weather import Weather, fetch_weather_observations
 logger = logging.getLogger(__name__)
 
 FORECAST_SLOTS_PER_DAY = 24 * 60 // WINDOW_MINUTES
-MODEL_VERSION = "xgboost-per-ride-v3"
+MODEL_VERSION = "xgboost-per-ride-v4"
 # v3: issue-date features (lags read only days before the issue date, horizon
 # rows, seasonal-naive feature), hourly open-only training rows from HourlyWait.
-FEATURE_VERSION = "issue-date-hourly-v3"
+# v4: the four interaction terms removed (P4 backtest: no worse, −0.01 min
+# hourly_open across horizons; trees find interactions themselves).
+FEATURE_VERSION = "issue-date-hourly-v4"
 EVALUATION_HORIZONS = {
     0: "same_day",
     1: "1_day",

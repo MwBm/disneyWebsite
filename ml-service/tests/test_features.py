@@ -306,8 +306,7 @@ def test_feature_matrix_has_every_feature_in_order_as_float32():
     row = dict(zip(FEATURE_NAMES, X[0]))
     assert row["hour"] == 14 and row["weekday"] == ISSUE.weekday() and row["month"] == 12
     assert row["tier"] == 3 and row["has_special_event"] == 1 and row["temp_range"] == 20
-    assert row["hour_x_weekday"] == 14 * ISSUE.weekday()
-    assert row["month_x_school_break"] == 12 * row["is_school_break"]
+    assert not any(name.endswith(("_x_weekday", "_x_weekend", "_x_school_break")) for name in FEATURE_NAMES)
     assert row["same_weekday_1"] == 30 and row["seasonal_naive"] == 30 and row["horizon_days"] == 0
 
 

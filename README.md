@@ -116,7 +116,7 @@ GitHub Actions: train.yml (dispatched daily 05:00 Pacific by cron-job.org; guard
   └── ml-service/train.py
         ├── Every open hour from the HourlyWait view, one snapshot
         ├── Issue-date features: calendar, DateContext, weather, lags read only
-        │   before the run's date, seasonal naive (23 total; ml-service/features.py)
+        │   before the run's date, seasonal naive (19 total; ml-service/features.py)
         ├── XGBoost per (park, ride), 10 horizons per open hour, issue-date walk-forward CV
         └── Upsert 30 days of DailyForecast slots, RideDayForecast + ParkDayForecast
             projections, RideCatalog, ModelRun and ForecastEvaluation

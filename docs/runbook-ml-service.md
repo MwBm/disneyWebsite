@@ -136,7 +136,7 @@ A forecast issued on a park date (the **issue date**) may read only park days **
 
 **Headliners:** `headlinerRideIds` in `ride-config.json` when set; otherwise the top quartile of rides by mean open hourly wait (ties broken by ride ID).
 
-### Features (23, in `FEATURE_NAMES` order)
+### Features (19, in `FEATURE_NAMES` order)
 
 | Feature | Notes |
 |---|---|
@@ -153,13 +153,24 @@ A forecast issued on a park date (the **issue date**) may read only park days **
 | `is_rainy` | 1.0 if precipitation ≥ 2.5 mm; `NaN` if unknown |
 | `precip_mm` | Total precipitation, mm; `NaN` if unknown |
 | `is_extreme_heat` | 1.0 if `temp_high` > 95°F; `NaN` if unknown |
-| `hour_x_weekday`, `hour_x_weekend`, `month_x_weekday`, `month_x_school_break` | Interaction terms |
 | `horizon_days` | Target day − issue date |
 | `same_weekday_1`, `same_weekday_2` | Same ride and hour on the last and second-to-last same weekday **before the issue date** (`target − 7·(h//7 + 1)` and one week earlier); `NaN` if closed then, never skipped to an older week |
 | `recent_mean_7d`, `recent_std_7d` | Same ride and hour over the 7 days before the issue date; `NaN` for an empty window, and the std is `NaN` with fewer than 2 values |
 | `seasonal_naive` | The seasonal-naive baseline's value for the row (see [below](#seasonal-naive-baseline-baselinepy)): the model learns a correction to the yardstick |
 
 Unknown waits are `NaN`, which XGBoost handles as missing rather than as a zero-minute wait. The matrix is float32 and built in chunks of 250k rows to bound memory.
+
+#### Feature decisions (P4, Dec 2026)
+
+Each candidate was backtested against the P3 feature set on the same 44 origins (06:00 Pacific, Oct 23 – Dec 5 2026). Differences are paired `hourly_open` MAE averaged over the six horizons, with a 90% interval from resampling whole origins. A removal was kept if it was no worse, an addition only if its interval excluded zero **and** `tests/test_synthetic_accuracy.py` still passed.
+
+| Change | Δ MAE (min) | Outcome |
+|---|---|---|
+| Remove `hour_x_weekday`, `hour_x_weekend`, `month_x_weekday`, `month_x_school_break` | −0.01 [−0.07, +0.05] | **Removed**: no worse, and trees find interactions themselves |
+| Add `day_of_year` | +0.04 [−0.08, +0.16] | Rejected: worse at h3 and h14 |
+| Add `days_to_nearest_holiday` (signed) | −0.15 [−0.23, −0.07] | Rejected for now. About 60% of the gain was within 3 days of a holiday; the rest came from days far from any holiday (Halloween weekend), where the feature acts as a date proxy. It also failed the synthetic test at h28 (2.87–3.03 against a 2.85 limit), even windowed to ±3 days, by absorbing a level shift. The backtest window is around Thanksgiving, so revisit with more seasons of data |
+| Add `hours_since_open`, `hours_until_close` | −0.01 [−0.04, +0.01] | Rejected: not significant. Tested on a proxy (the park's observed hours on the reference same weekday), because the stored schedule (`openingTime`/`closingTime`) does not exist before Dec 2026 |
+| Add the ticketed-event type | — | Not testable: `DateContext.specialEvent` holds one generic label ("Special Ticketed Event") on 6 days, so it carries no more than `has_special_event` |
 
 ### Date context
 
