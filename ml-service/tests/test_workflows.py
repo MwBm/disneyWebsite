@@ -7,14 +7,13 @@ These tests keep the guard against that from quietly drifting.
 import os
 import re
 import subprocess
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
 import pytest
 import yaml
 
 from common import PARK_TZ, TRAIN_LOCAL_TIME
-from pipeline import PARK_CLOSED_LOCAL_HOURS
 
 REPO = Path(__file__).resolve().parents[2]
 WORKFLOWS_DIR = REPO / ".github" / "workflows"
@@ -223,17 +222,31 @@ def test_train_can_be_dispatched_with_a_force_switch():
     assert _train_step()["env"]["FORCE"] == "${{ inputs.force }}"
 
 
+# How late GitHub started scheduled runs, late October to early December 2026.
+GITHUB_SCHEDULE_DELAY = (timedelta(hours=7), timedelta(hours=12))
+
+
 @pytest.mark.parametrize("day", [date(2027, 1, 15), date(2027, 7, 15)], ids=["PST", "PDT"])
-def test_the_fallback_schedule_is_between_the_dispatch_and_opening(day):
-    """If GitHub were on time, the fallback would start after cron-job.org's
-    dispatch (so it finds today's run and skips) and before the first forecast
-    hour (so a missed dispatch still forecasts the whole day)."""
+def test_an_on_time_fallback_starts_after_that_days_dispatch(day):
+    """On time, the fallback runs the same Pacific day after cron-job.org's
+    dispatch, so --once-per-day finds that day's forecasts and skips."""
     minutes = _daily_cron_minutes("train.yml")
-    utc = datetime.combine(day, time(minutes // 60, minutes % 60), tzinfo=timezone.utc)
-    local = utc.astimezone(PARK_TZ)
-    first_forecast_hour = max(PARK_CLOSED_LOCAL_HOURS) + 1
-    assert local.date() == day
-    assert TRAIN_LOCAL_TIME < local.time() < time(first_forecast_hour), local
+    on_time = datetime.combine(day, time(minutes // 60, minutes % 60), tzinfo=timezone.utc).astimezone(PARK_TZ)
+    dispatch = datetime.combine(on_time.date(), TRAIN_LOCAL_TIME, tzinfo=PARK_TZ)
+    assert on_time > dispatch
+
+
+@pytest.mark.parametrize("day", [date(2027, 1, 15), date(2027, 7, 15)], ids=["PST", "PDT"])
+@pytest.mark.parametrize("delay", GITHUB_SCHEDULE_DELAY, ids=["7h", "12h"])
+def test_a_late_fallback_still_forecasts_most_of_the_next_day(day, delay):
+    """GitHub's usual lag lands the fallback the next Pacific morning, after the
+    dispatch (it skips) and before noon (a missed dispatch costs a morning, not a day)."""
+    minutes = _daily_cron_minutes("train.yml")
+    on_time = datetime.combine(day, time(minutes // 60, minutes % 60), tzinfo=timezone.utc)
+    late = (on_time + delay).astimezone(PARK_TZ)
+    next_day = on_time.astimezone(PARK_TZ).date() + timedelta(days=1)
+    assert late.date() == next_day
+    assert TRAIN_LOCAL_TIME <= late.time() < time(12, 0), late
 
 
 def test_overlapping_train_runs_queue_instead_of_running_together():

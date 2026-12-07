@@ -8,7 +8,7 @@
 |---|---|---|---|
 | `collect.yml` | Dispatch every 30 min (cron-job.org) | 10 min | Record live waits; keep scheduled workflows enabled |
 | `freshness.yml` | Daily 13:47 UTC + dispatch | 10 min | Alert when the forecast window, training, or archive is stale |
-| `train.yml` | Dispatch daily 05:00 Pacific (cron-job.org) + fallback 13:17 UTC | 20 min | Retrain on all history, write the 30-day forecast window and its daily projections |
+| `train.yml` | Dispatch daily 05:00 Pacific (cron-job.org) + fallback 06:17 UTC | 20 min | Retrain on all history, write the 30-day forecast window and its daily projections |
 | `archive.yml` | Sundays 09:00 UTC + dispatch | 10 min | Raw rows older than 30 days → `HourlyWaitSummary`; apply every table's retention |
 | `sync-date-context.yml` | Daily 05:30 UTC + dispatch | 10 min | Tier, holiday and weather via the Vercel endpoint |
 | `import-dca-history.yml` | Dispatch only | 15 min | One-time DCA Kaggle backfill |
@@ -58,7 +58,7 @@ To check immediately: `gh workflow run freshness.yml`.
 
 **Trigger:** a cron-job.org job dispatches it at **05:00 America/Los_Angeles**, before the parks open. The run's issue date is then the first day it forecasts, every earlier day is complete, and `same_day` covers the whole day. That is what the issue-date features (`features.py`) and the backtest's default origins assume.
 
-GitHub's own `schedule:` (13:17 UTC: 05:17 PST, 06:17 PDT) is only a fallback. From late October to early December 2026, GitHub started scheduled runs 7–12 hours late, while cron-job.org dispatches land within seconds. Every automatic run calls `train.py --once-per-day`, which exits without training (and without a `CollectRun` row) when a `ModelRun` of the current `MODEL_VERSION` already has today's Pacific date as its `trainingCutoff`. On a normal day the fallback is therefore a no-op. If the check itself fails (database unreachable), the job trains anyway: a duplicate run is cheaper than a missed day. `concurrency: train` queues a run that starts while another is in progress, so the second one sees the first's `ModelRun`.
+GitHub's own `schedule:` (06:17 UTC: 22:17 PST, 23:17 PDT) is only a fallback. From late October to early December 2026 GitHub started that slot 7–12 hours late, about 05:00–11:30 Pacific the next morning, while cron-job.org dispatches land within seconds. The slot is chosen for that observed lag: a late start comes after the dispatch, or early enough to forecast the day if the dispatch was missed, and an on-time evening start finds that day's forecasts already issued. Every automatic run calls `train.py --once-per-day`, which exits without training (and without a `CollectRun` row) when a `ModelRun` of the current `MODEL_VERSION` already has today's Pacific date as its `trainingCutoff`. On a normal day the fallback is therefore a no-op. If the check itself fails (database unreachable), the job trains anyway: a duplicate run is cheaper than a missed day. `concurrency: train` queues a run that starts while another is in progress, so the second one sees the first's `ModelRun`.
 
 To retrain on a day that already has forecasts (after a fix, say), dispatch with **force**: `gh workflow run train.yml -f force=true`. A plain dispatch (`gh workflow run train.yml`) is guarded like the scheduled run.
 

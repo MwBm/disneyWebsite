@@ -290,7 +290,7 @@ An end-to-end accuracy check on synthetic history with a known level shift (abou
 - every job has a timeout
 - scripts run by workflows exist
 - production jobs install runtime dependencies only
-- train.yml: a boolean `force` dispatch input; the fallback cron falls between the 05:00 Pacific dispatch and the first forecast hour in both PST and PDT; overlapping runs queue (`concurrency: train`); `contents: read` only; the step runs `train.py --once-per-day` for scheduled and plain dispatched runs and plain `train.py` only when forced (run with a stub `python`)
+- train.yml: a boolean `force` dispatch input; the fallback cron starts after that day's 05:00 Pacific dispatch when on time, and with GitHub's observed 7–12 h lag lands the next morning between the dispatch and noon, in both PST and PDT; overlapping runs queue (`concurrency: train`); `contents: read` only; the step runs `train.py --once-per-day` for scheduled and plain dispatched runs and plain `train.py` only when forced (run with a stub `python`)
 - sync-date-context's fallback starts at least 30 minutes before train's
 
 ### `tests/test_import_dca_kaggle_history.py`

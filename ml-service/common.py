@@ -25,7 +25,8 @@ PARK_TZ = ZoneInfo("America/Los_Angeles")
 # parks open, so a run's issue date is the first park day it forecasts and
 # every earlier day is complete (features.py reads only days before the issue
 # date). train.yml's own schedule is a fallback; tests/test_workflows.py checks
-# it falls between this time and opening. The backtest's default origins use it.
+# it lands after this time even when GitHub starts it hours late. The
+# backtest's default origins use it.
 TRAIN_LOCAL_TIME = clock_time(5, 0)
 
 # WaitTimeRecord.windowedAt and DailyForecast.forecastFor are aligned to this.

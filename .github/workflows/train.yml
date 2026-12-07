@@ -9,9 +9,13 @@ name: Daily Train + Forecast
 # force to retrain anyway. tests/test_workflows.py pins these rules.
 on:
   schedule:
-    # 05:17 PST / 06:17 PDT if GitHub were on time; off the top of the hour,
+    # 22:17 PST / 23:17 PDT. GitHub has been starting this slot 7-12 hours
+    # late, which lands it at about 05:00-11:30 Pacific the next morning:
+    # usually after the dispatch (so it skips) and early enough to forecast
+    # the day if the dispatch was missed. An on-time evening start skips too,
+    # because that day's dispatch already issued. Off the top of the hour,
     # when GitHub delays scheduled runs the most.
-    - cron: "17 13 * * *"
+    - cron: "17 6 * * *"
   workflow_dispatch:
     inputs:
       force:
