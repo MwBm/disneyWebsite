@@ -119,6 +119,7 @@ Marked `integration` and deselected by default (`pytest.ini`). `conftest.py` pro
 - features built from the real `HourlyWait` view equal features built from the same hours in memory (`test_evaluations_db.py`);
 - `WeatherObservation` (`test_weather_db.py`): round trip by park date, a refetch replacing values and `fetchedAt`, an inclusive range; contexts joined on each day's Pacific date and park through `fetch_day_contexts` and `as_of_context_for`;
 - `train.main()` stores observed weather and records `contextCoverage`, and still succeeds when the archive is down;
+- `--once-per-day` against real `ModelRun` rows: a second run on the same Pacific date skips while a forced run trains; the check compares Pacific dates across the UTC midnight and in PDT, and ignores other model versions and the baseline;
 - `WeatherObservation` is closed to the Data API, stays revoked even if default grants come back, and RLS hides rows if a grant is added; the new `DateContext` schedule columns are nullable;
 - the backtest's production replay (`test_backtest_db.py`): runs picked by Pacific issue date and model version, the origin equal to the stored millisecond `trainingCutoff`, evaluation rows read back with park dates, horizons and NULL actuals, the full `--origins production` CLI pairing a prediction while writing nothing, and the snapshot transaction refusing writes;
 - migration backfills applied to pre-existing rows;
@@ -257,7 +258,7 @@ An end-to-end accuracy check on synthetic history with a known level shift (abou
   - horizon 0 is only the slots after the issue time, and a morning origin (a late real run) replays the whole day from 08:00;
   - training uses rows before the issue date, without CV;
   - a ride stale at the origin gets no points; an origin with no active ride is skipped; no origins or no horizons means no points.
-- Origins match train.yml's cron; `--origin-local-time` origins are that Pacific time on each issue date across DST and respect `--every`; an empty range or a bad step is rejected.
+- Default origins are 05:00 Pacific (`TRAIN_LOCAL_TIME`) on each issue date across DST; `--origin-local-time` origins are that Pacific time on each issue date across DST and respect `--every`; an empty range or a bad step is rejected.
 - Production comparison:
   - `stored_daily_mean` rounds like the nightly job;
   - the recorded summary counts only rows with an actual;
@@ -267,7 +268,8 @@ An end-to-end accuracy check on synthetic history with a known level shift (abou
 
 ### `tests/test_train.py`
 - `train.main()` exits non-zero without `DATABASE_URL` / `DIRECT_URL`
-- `build_forecast_slots(days=30)` spans exactly 30 Pacific calendar days; the 06:17 UTC run covers tonight plus 29 full days
+- `build_forecast_slots(days=30)` spans exactly 30 Pacific calendar days; the 05:00 Pacific run writes 30 whole days, and a late-evening fallback run still writes 29 full days after tonight
+- `--once-per-day`: skips (no training, no `CollectRun` row) when a `ModelRun` of the current version has today's Pacific date, checked on its own autocommit connection with the same instant the run then uses; trains when there is none, when the result is empty, or when the check cannot connect or its query fails (logged); a programming error is not swallowed; without the flag it never checks; no database URL fails without connecting; unknown arguments are rejected
 - Observed weather for the 10 Pacific days before today is upserted and committed before `generate_forecasts` opens its snapshot, and counted in the run's rows; an archive outage (400 or 503) is logged and the forecasts still succeed
 
 ### `tests/test_archive_main.py`
@@ -288,6 +290,8 @@ An end-to-end accuracy check on synthetic history with a known level shift (abou
 - every job has a timeout
 - scripts run by workflows exist
 - production jobs install runtime dependencies only
+- train.yml: a boolean `force` dispatch input; the fallback cron falls between the 05:00 Pacific dispatch and the first forecast hour in both PST and PDT; overlapping runs queue (`concurrency: train`); `contents: read` only; the step runs `train.py --once-per-day` for scheduled and plain dispatched runs and plain `train.py` only when forced (run with a stub `python`)
+- sync-date-context's fallback starts at least 30 minutes before train's
 
 ### `tests/test_import_dca_kaggle_history.py`
 - Ride-name aliases, hourly aggregation, and skipping excluded, zero-wait and unmapped rows

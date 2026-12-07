@@ -112,7 +112,7 @@ GitHub Actions: collect.yml (dispatched every 30 min by cron-job.org)
 GitHub Actions: freshness.yml (daily 13:47 UTC)
   └── ml-service/check_freshness.py ← fails when training, the forecast window or the archive is stale
 
-GitHub Actions: train.yml (daily 06:17 UTC)
+GitHub Actions: train.yml (dispatched daily 05:00 Pacific by cron-job.org; guarded fallback schedule)
   └── ml-service/train.py
         ├── Every open hour from the HourlyWait view, one snapshot
         ├── Issue-date features: calendar, DateContext, weather, lags read only

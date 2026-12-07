@@ -23,9 +23,10 @@ Read-only against the database:
     python backtest.py --first-issue 2026-10-24 --last-issue 2026-12-04 --every 3 \\
         --origin-local-time 06:00 --output /tmp/backtest.json
 
-Origins are the scheduled 06:17 UTC runs by default (--origins nightly);
---origin-local-time HH:MM moves them to that Pacific time on each issue date
-(06:00 is the pre-open run, the right choice for comparing models).
+Origins are the scheduled pre-open runs by default (--origins nightly):
+common.TRAIN_LOCAL_TIME (05:00 Pacific) on each issue date, when cron-job.org
+dispatches train.yml. --origin-local-time HH:MM moves them to another Pacific
+time.
 --origins production replays the times the recorded ModelRuns really started
 (trainingCutoff), which validates the harness against what production
 actually predicted, run by run (prediction_fidelity).
@@ -43,7 +44,7 @@ from typing import NamedTuple, Optional
 import numpy as np
 
 from baseline import HourlyWaits, baseline_slot_predictions, issue_date_of
-from common import PARK_TZ, as_utc, connect, database_url_from_env
+from common import PARK_TZ, TRAIN_LOCAL_TIME, as_utc, connect, database_url_from_env
 from features import ContextFor, TrainingSet, WaitGrid, build_training_set
 from model import train_ride_models
 from pipeline import (
@@ -61,7 +62,6 @@ from weather import fetch_weather_observations
 
 logger = logging.getLogger(__name__)
 
-NIGHTLY_RUN_UTC = time(6, 17)  # train.yml's cron
 DEFAULT_HORIZONS = tuple(sorted(EVALUATION_HORIZONS))
 
 
@@ -75,24 +75,19 @@ class ForecastPoint(NamedTuple):
     baseline: float | None
 
 
-def nightly_origins(first_issue: date, last_issue: date, every_days: int, local_time: Optional[time] = None) -> list[datetime]:
+def nightly_origins(first_issue: date, last_issue: date, every_days: int, local_time: time = TRAIN_LOCAL_TIME) -> list[datetime]:
     """One origin per Pacific issue date first_issue..last_issue, every `every_days`.
 
-    Without `local_time`: the scheduled 06:17 UTC train runs. 06:17 UTC is the
-    previous evening in Pacific time, so issue date D is the run on UTC date
-    D + 1, and its same-day horizon is the tail of a day. With `local_time`:
-    that Pacific wall-clock time on each issue date (DST-aware), e.g. 06:00,
-    the pre-open run every feature's issue-date cutoff is designed for.
+    Each is `local_time` Pacific wall-clock time on its issue date (DST-aware);
+    by default the scheduled pre-open run, which every feature's issue-date
+    cutoff is designed for.
     """
     if every_days < 1:
         raise ValueError(f"every_days must be at least 1, got {every_days}")
     origins = []
     day = first_issue
     while day <= last_issue:
-        if local_time is None:
-            origins.append(datetime.combine(day + timedelta(days=1), NIGHTLY_RUN_UTC, tzinfo=timezone.utc))
-        else:
-            origins.append(datetime.combine(day, local_time, tzinfo=PARK_TZ).astimezone(timezone.utc))
+        origins.append(datetime.combine(day, local_time, tzinfo=PARK_TZ).astimezone(timezone.utc))
         day += timedelta(days=every_days)
     return origins
 
@@ -411,8 +406,12 @@ def _fmt(stats: dict | None) -> str:
     return f"{stats['mae']:5.2f} ({stats['bias']:+5.2f}) n={stats['n']}"
 
 
+def local_time_label(local_time: time) -> str:
+    return f"{local_time.strftime('%H:%M')} Pacific on each issue date"
+
+
 ORIGIN_LABELS = {
-    "nightly": "scheduled 06:17 UTC runs",
+    "nightly": local_time_label(TRAIN_LOCAL_TIME),
     "production": "recorded production run times",
 }
 
@@ -453,7 +452,7 @@ def _local_time(value: str) -> time:
 
 def origin_label(args) -> str:
     if args.origins == "nightly" and args.origin_local_time is not None:
-        return f"{args.origin_local_time.strftime('%H:%M')} Pacific on each issue date"
+        return local_time_label(args.origin_local_time)
     return ORIGIN_LABELS[args.origins]
 
 
@@ -462,12 +461,12 @@ def _parse_args(argv):
     parser.add_argument("--first-issue", type=date.fromisoformat, required=True, help="first Pacific issue date")
     parser.add_argument("--last-issue", type=date.fromisoformat, required=True, help="last Pacific issue date")
     parser.add_argument("--origins", choices=ORIGIN_SOURCES, default="nightly",
-                        help="nightly: scheduled 06:17 UTC runs (default, for comparing models); "
+                        help="nightly: the scheduled pre-open run on each issue date (default, for comparing models); "
                              "production: the recorded runs' real start times (for validating the harness)")
     parser.add_argument("--every", type=int, help="days between nightly origins (default 1)")
     parser.add_argument("--origin-local-time", type=_local_time,
-                        help="HH:MM Pacific on each issue date instead of 06:17 UTC (nightly origins only); "
-                             "06:00 is the pre-open run")
+                        help=f"HH:MM Pacific on each issue date instead of {TRAIN_LOCAL_TIME.strftime('%H:%M')}, "
+                             "the scheduled pre-open run (nightly origins only)")
     parser.add_argument("--horizons", default=",".join(map(str, DEFAULT_HORIZONS)),
                         help="comma-separated park-day horizons (default: the evaluation horizons)")
     parser.add_argument("--model-version", default=MODEL_VERSION,
@@ -489,6 +488,8 @@ def _parse_args(argv):
 def resolve_origins(conn, args) -> list[datetime]:
     if args.origins == "production":
         return fetch_production_origins(conn, args.first_issue, args.last_issue, args.model_version)
+    if args.origin_local_time is None:
+        return nightly_origins(args.first_issue, args.last_issue, args.every)
     return nightly_origins(args.first_issue, args.last_issue, args.every, args.origin_local_time)
 
 

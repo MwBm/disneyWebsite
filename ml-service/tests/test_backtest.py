@@ -11,7 +11,7 @@ import pytest
 
 import backtest as bt
 from baseline import HourlyWait
-from common import PARK_TZ
+from common import PARK_TZ, TRAIN_LOCAL_TIME
 from features import WaitGrid, build_training_set
 from pipeline import as_of_context_for
 from schemas import DateContext
@@ -181,16 +181,16 @@ def test_no_origins_or_no_horizons_means_no_points():
     assert _run(waits, [ORIGIN], []) == []
 
 
-def test_origins_are_the_nightly_runs_for_the_given_pacific_issue_dates():
-    """train.yml runs at 06:17 UTC, which is the previous evening in Pacific time."""
-    origins = bt.nightly_origins(date(2026, 11, 1), date(2026, 11, 7), every_days=3)
+def test_origins_are_the_scheduled_pre_open_runs_on_the_given_pacific_issue_dates():
+    """cron-job.org dispatches train.yml at 05:00 Pacific, before the parks open."""
+    origins = bt.nightly_origins(date(2026, 10, 29), date(2026, 11, 4), every_days=3)
 
     assert origins == [
-        datetime(2026, 11, 2, 6, 17, tzinfo=timezone.utc),
-        datetime(2026, 11, 5, 6, 17, tzinfo=timezone.utc),
-        datetime(2026, 11, 8, 6, 17, tzinfo=timezone.utc),
+        datetime(2026, 10, 29, 12, 0, tzinfo=timezone.utc),  # 05:00 PDT
+        datetime(2026, 11, 1, 13, 0, tzinfo=timezone.utc),   # 05:00 PST on the fall-back day
+        datetime(2026, 11, 4, 13, 0, tzinfo=timezone.utc),
     ]
-    assert [o.astimezone(PARK_TZ).date() for o in origins] == [date(2026, 11, 1), date(2026, 11, 4), date(2026, 11, 7)]
+    assert [o.astimezone(PARK_TZ).date() for o in origins] == [date(2026, 10, 29), date(2026, 11, 1), date(2026, 11, 4)]
 
 
 def test_local_time_origins_are_that_pacific_time_on_each_issue_date_across_dst():
@@ -209,13 +209,11 @@ def test_local_time_origins_respect_every():
     assert [o.astimezone(PARK_TZ).strftime("%m-%d %H:%M") for o in origins] == ["03-01 06:00", "03-05 06:00", "03-09 06:00"]
 
 
-def test_nightly_run_time_matches_the_train_workflow():
-    import re
-    from pathlib import Path
-
-    workflow = (Path(__file__).resolve().parents[2] / ".github" / "workflows" / "train.yml").read_text()
-    minute, hour = re.search(r'cron:\s*"(\d+) (\d+) \* \* \*"', workflow).groups()
-    assert (int(hour), int(minute)) == (bt.NIGHTLY_RUN_UTC.hour, bt.NIGHTLY_RUN_UTC.minute)
+def test_default_origins_are_the_scheduled_train_time():
+    assert bt.nightly_origins(date(2026, 7, 4), date(2026, 7, 4), 1) == bt.nightly_origins(
+        date(2026, 7, 4), date(2026, 7, 4), 1, TRAIN_LOCAL_TIME,
+    )
+    assert TRAIN_LOCAL_TIME == time(5, 0)
 
 
 def test_nightly_origins_reject_an_empty_range_and_a_bad_step():
@@ -348,7 +346,7 @@ def test_report_names_the_origin_source_and_shows_fidelity():
 def test_report_shows_a_dash_where_a_horizon_has_no_numbers():
     text = bt.format_report(_report(origin_source="nightly", fidelity={}))
 
-    assert "scheduled 06:17 UTC runs" in text
+    assert "05:00 Pacific on each issue date" in text
     [row_0] = [line for line in text.splitlines() if line.strip().startswith("0 |")]
     assert set(row_0.replace("|", "").split()) == {"0", "—"}
 

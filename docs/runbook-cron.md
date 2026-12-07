@@ -8,7 +8,7 @@
 |---|---|---|---|
 | `collect.yml` | Dispatch every 30 min (cron-job.org) | 10 min | Record live waits; keep scheduled workflows enabled |
 | `freshness.yml` | Daily 13:47 UTC + dispatch | 10 min | Alert when the forecast window, training, or archive is stale |
-| `train.yml` | Daily 06:17 UTC + dispatch | 20 min | Retrain on all history, write the 30-day forecast window and its daily projections |
+| `train.yml` | Dispatch daily 05:00 Pacific (cron-job.org) + fallback 13:17 UTC | 20 min | Retrain on all history, write the 30-day forecast window and its daily projections |
 | `archive.yml` | Sundays 09:00 UTC + dispatch | 10 min | Raw rows older than 30 days → `HourlyWaitSummary`; apply every table's retention |
 | `sync-date-context.yml` | Daily 05:30 UTC + dispatch | 10 min | Tier, holiday and weather via the Vercel endpoint |
 | `import-dca-history.yml` | Dispatch only | 15 min | One-time DCA Kaggle backfill |
@@ -56,9 +56,22 @@ To check immediately: `gh workflow run freshness.yml`.
 
 ## `train.yml`: daily model training
 
-**Trigger:** 06:17 UTC daily (23:17 Pacific in summer, 22:17 in winter, after the parks close), or dispatch. The nonzero minute avoids the scheduler's busiest boundary.
+**Trigger:** a cron-job.org job dispatches it at **05:00 America/Los_Angeles**, before the parks open. The run's issue date is then the first day it forecasts, every earlier day is complete, and `same_day` covers the whole day. That is what the issue-date features (`features.py`) and the backtest's default origins assume.
 
-Runs `python train.py`, logged as `CollectRun.job = 'train'`:
+GitHub's own `schedule:` (13:17 UTC: 05:17 PST, 06:17 PDT) is only a fallback. From late October to early December 2026, GitHub started scheduled runs 7–12 hours late, while cron-job.org dispatches land within seconds. Every automatic run calls `train.py --once-per-day`, which exits without training (and without a `CollectRun` row) when a `ModelRun` of the current `MODEL_VERSION` already has today's Pacific date as its `trainingCutoff`. On a normal day the fallback is therefore a no-op. If the check itself fails (database unreachable), the job trains anyway: a duplicate run is cheaper than a missed day. `concurrency: train` queues a run that starts while another is in progress, so the second one sees the first's `ModelRun`.
+
+To retrain on a day that already has forecasts (after a fix, say), dispatch with **force**: `gh workflow run train.yml -f force=true`. A plain dispatch (`gh workflow run train.yml`) is guarded like the scheduled run.
+
+**cron-job.org setup** (the same account as collect's job):
+- URL: `https://api.github.com/repos/<owner>/<repo>/actions/workflows/train.yml/dispatches`, method `POST`, body `{"ref":"main"}`
+- headers: `Authorization: Bearer <fine-grained token with Actions: read and write on this repository only>`, `Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2022-11-28`
+- schedule: every day at 05:00, time zone `America/Los_Angeles` (cron-job.org follows DST)
+- expected response: `204`. Turn on failure notifications.
+- a second job, identical but for `sync-date-context.yml` at **04:30**, refreshes `DateContext` first (see below).
+
+Collect's job already uses such a token; it may be reused if it is scoped to this repository.
+
+Runs `python train.py --once-per-day`, logged as `CollectRun.job = 'train'`:
 
 1. Build 30 Pacific days of forecast slots
 2. In one `REPEATABLE READ` snapshot, read every open hour from the `HourlyWait` view (raw and archived hours alike)
@@ -85,7 +98,7 @@ Training reads every unarchived raw row, so a late archive loses nothing, but ea
 
 ## `sync-date-context.yml`: date-context sync
 
-**Trigger:** daily at 05:30 UTC, ahead of `train.yml` (06:17 UTC), or dispatch. `ml-service/tests/test_workflows.py` fails if the sync stops being daily or starts less than 30 minutes before training.
+**Trigger:** a cron-job.org job dispatches it at **04:30 America/Los_Angeles**, half an hour before training (setup as for [train.yml](#trainyml-daily-model-training), with `sync-date-context.yml` in the URL). GitHub's `schedule:` at 05:30 UTC is a fallback; a repeated sync is harmless because it upserts. `ml-service/tests/test_workflows.py` fails if the fallback stops being daily or starts less than 30 minutes before train's fallback.
 
 Calls `GET $APP_URL/api/cron/sync-date-context` with `Authorization: Bearer $CRON_SECRET`. The endpoint:
 
@@ -149,4 +162,5 @@ curl -fsS -H "Authorization: Bearer $CRON_SECRET" "$APP_URL/api/cron/sync-date-c
 ## Pausing
 
 - **Collect:** pause the cron-job.org job. Collect has no schedule of its own.
+- **Train and sync-date-context** are also dispatched by cron-job.org: pause those jobs as well.
 - **freshness, train, archive, sync-date-context:** `gh workflow disable <file>` alone is undone within 30 minutes by collect's keepalive. Remove the workflow's `schedule:` block and its entry in `SCHEDULED_WORKFLOWS` (`collect.yml`) in the same commit; `tests/test_workflows.py` requires the two to match.

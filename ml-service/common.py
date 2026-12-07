@@ -10,7 +10,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, time as clock_time, timezone
 from typing import NamedTuple, Optional
 from zoneinfo import ZoneInfo
 
@@ -20,6 +20,13 @@ import psycopg
 logger = logging.getLogger(__name__)
 
 PARK_TZ = ZoneInfo("America/Los_Angeles")
+
+# cron-job.org dispatches train.yml at this Pacific wall-clock time, before the
+# parks open, so a run's issue date is the first park day it forecasts and
+# every earlier day is complete (features.py reads only days before the issue
+# date). train.yml's own schedule is a fallback; tests/test_workflows.py checks
+# it falls between this time and opening. The backtest's default origins use it.
+TRAIN_LOCAL_TIME = clock_time(5, 0)
 
 # WaitTimeRecord.windowedAt and DailyForecast.forecastFor are aligned to this.
 WINDOW_MINUTES = 30

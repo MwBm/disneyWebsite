@@ -82,7 +82,7 @@ It never reads from the database: at 48 runs a day, any read is multiplied again
 
 Run time: on Dec 2026 data (about 240k open hours, 2.4M training rows) loading and building features takes about 40 s, and fitting about 1 s per ride per fit (five fits per ride with CV), well inside train.yml's 20-minute timeout. `ModelRun.metrics.timings` records each run's phases; check it if the timeout ever gets close.
 
-train.yml is scheduled for 06:17 UTC (23:17 Pacific in summer), but GitHub starts scheduled runs hours late: from late October to early December 2026 most runs started between 05:00 and 11:00 Pacific on the *following* morning, and a few started late at night or in the afternoon. `ModelRun.trainingCutoff` records when each run really started. Each run writes the rest of its issue day plus the next 29 days, so when today's slots are written depends on when the run started.
+cron-job.org dispatches train.yml at 05:00 Pacific (`common.TRAIN_LOCAL_TIME`), before the parks open, so each run writes all of its issue day plus the next 29 days. train.yml's GitHub schedule is a guarded fallback: GitHub started scheduled runs 7–12 hours late from late October to early December 2026, anywhere from the previous evening to the next afternoon, which made `same_day` cover a different part of the day each run. `--once-per-day` makes the fallback a no-op once today's forecasts exist; see [runbook-cron.md](runbook-cron.md#trainyml-daily-model-training). `ModelRun.trainingCutoff` records when each run really started.
 
 ## Archive (`archive.py`)
 
@@ -251,12 +251,12 @@ cd ml-service
 export DATABASE_URL="<Supabase pooler URL>"   # read-only transaction; the transaction pooler (6543) works
 python backtest.py --first-issue 2026-10-23 --last-issue 2026-12-05 --every 1 --output /tmp/backtest.json
 python backtest.py --first-issue 2026-10-23 --last-issue 2026-12-05 --origins production   # validate the harness
-python backtest.py --first-issue 2026-10-23 --last-issue 2026-12-05 --every 1 --origin-local-time 06:00   # model acceptance
+python backtest.py --first-issue 2026-10-23 --last-issue 2026-12-05 --origin-local-time 22:17   # a late fallback run
 ```
 
 `--origins` picks the origins (the moments the job is replayed at):
-- `nightly` (default): the scheduled 06:17 UTC run for each Pacific issue date, every `--every` days. Use it to compare models, because every model gets the same origins. Real runs start hours later (see above), so its `same_day` horizon covers only the late-evening slots, while production's `same_day` covers most of the day.
-  - `--origin-local-time HH:MM` puts each origin at that Pacific wall-clock time on its issue date instead (DST-aware). **Model changes are accepted at `06:00`**, the pre-open run the job is meant to make: the new model must match or beat the current one on `hourly_open` at every horizon, with the baseline reported beside it. Not allowed with `--origins production`.
+- `nightly` (default): the scheduled pre-open run, 05:00 Pacific (`common.TRAIN_LOCAL_TIME`) on each issue date, every `--every` days. Use it to compare models, because every model gets the same origins. **Model changes are accepted on these origins**: the new model must match or beat the current one on `hourly_open` at every horizon, with the baseline reported beside it.
+  - `--origin-local-time HH:MM` puts each origin at another Pacific wall-clock time on its issue date (DST-aware), for example `22:17` to see what a late-evening fallback run gets. Not allowed with `--origins production`.
 - `production`: each recorded run of the current `MODEL_VERSION` in the date range, at its `trainingCutoff`. Days with no run have no origin. Use it to check the harness: the report's `replay vs prod` column is the backtest's ride-day prediction minus the one production stored for the same run, ride and day, so it doesn't depend on how actuals are defined. `--every` is refused here.
 
 `--model-version` (default: the current `MODEL_VERSION`) picks whose recorded runs are the production comparison and the `production` origins. `--no-weather` makes every weather value unknown, in training and at the slots: the ablation for checking where a weather gain comes from.
@@ -283,7 +283,7 @@ Known differences from the recorded production numbers:
 - raw rows from before the last archive are hourly now, where they were 30-minute then;
 - tier and special event come from the latest `DateContext` rows, not the values at issue time;
 - target-day weather follows `context_as_of`: the observed day stands in for the forecast up to 16 days ahead, and climatology beyond, as the sync does. Observed weather is better than a real 7–16-day forecast, so check any weather gain with `--no-weather`;
-- with `--origins nightly`, origins are the scheduled run time, while real runs start hours later. This mostly affects `same_day`: the two production runs that did start near 22:00 Pacific (Oct 24 and Dec 2) recorded `same_day` errors of 8.6 and 13.5 minutes with a strongly negative bias, matching the backtest's `same_day`.
+- before the cron-job.org trigger, real runs started at scattered times (see above), so `--origins nightly` and the recorded production numbers cover different parts of `same_day`. The two production runs that started near 22:00 Pacific (Oct 24 and Dec 2) recorded `same_day` errors of 8.6 and 13.5 minutes with a strongly negative bias.
 
 ## DCA Kaggle Historical Import
 

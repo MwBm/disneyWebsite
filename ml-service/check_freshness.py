@@ -5,9 +5,10 @@ time-window guard remains for manual or legacy callers that invoke it without
 --force; the workflow always passes --force.
 
 Problems it reports:
-- no successful train run for longer than MAX_TRAIN_AGE. train.yml fires at
-  06:17 UTC, and freshness.yml checks later that day to allow for routine
-  GitHub scheduler delay while still reporting a missed nightly run.
+- no successful train run for longer than MAX_TRAIN_AGE. cron-job.org
+  dispatches train.yml at 05:00 Pacific, with a GitHub schedule as a late
+  fallback; the slack allows for that fallback while still reporting a
+  missed day.
 - a forecast horizon shorter than MIN_HORIZON. Each healthy train run writes
   29 days ahead, so this catches a run that "succeeds" with a short window.
 - raw wait times older than RAW_RETENTION_DAYS + ARCHIVE_GRACE_DAYS, meaning

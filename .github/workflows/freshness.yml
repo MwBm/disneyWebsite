@@ -2,7 +2,7 @@ name: Forecast Freshness
 
 on:
   schedule:
-    # Run well after the 06:17 UTC train. Avoid :00, when GitHub's scheduler
+    # Run after the 05:00 Pacific train dispatch. Avoid :00, when GitHub's scheduler
     # is busiest, and keep this alert separate from successful collection.
     - cron: "47 13 * * *"
   workflow_dispatch:

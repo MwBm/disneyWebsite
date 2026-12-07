@@ -165,6 +165,56 @@ def test_train_writes_the_full_window_and_reruns_upsert_in_place(pg, open_meteo)
     assert runs[0][1] == first_count
 
 
+def test_once_per_day_skips_a_second_run_on_the_same_pacific_date(pg, open_meteo):
+    now = datetime.now(timezone.utc)
+    _seed_training_data(pg, now)
+
+    assert train.main(["--once-per-day"]) == 0
+    first = _count(pg, "ModelRun", "version = %s", (pipeline.MODEL_VERSION,))
+    assert train.main(["--once-per-day"]) == 0
+
+    assert first == 1
+    assert _count(pg, "ModelRun", "version = %s", (pipeline.MODEL_VERSION,)) == 1
+    assert [(job, success) for job, _, success, _ in _runs(pg)] == [("train", True)]
+    # Without the flag (a forced dispatch) it trains again.
+    assert train.main() == 0
+    assert _count(pg, "ModelRun", "version = %s", (pipeline.MODEL_VERSION,)) == 2
+
+
+def _model_run(pg, version, cutoff):
+    pg.execute(
+        'INSERT INTO "ModelRun" (id, version, "featureVersion", "trainingCutoff", metrics) VALUES (%s, %s, %s, %s, %s)',
+        (str(uuid.uuid4()), version, "f", cutoff, "{}"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("cutoff", "now", "issued"),
+    [
+        # 05:03 PST on Dec 7 issued Dec 7: a later run that day skips.
+        (datetime(2026, 12, 7, 13, 3), datetime(2026, 12, 7, 20, 0, tzinfo=timezone.utc), True),
+        # 23:10 PST on Dec 6 is still Dec 6 in the park, though Dec 7 in UTC.
+        (datetime(2026, 12, 7, 7, 10), datetime(2026, 12, 7, 13, 0, tzinfo=timezone.utc), False),
+        (datetime(2026, 12, 7, 7, 10), datetime(2026, 12, 7, 7, 50, tzinfo=timezone.utc), True),
+        # Yesterday's pre-open run does not count for today.
+        (datetime(2026, 12, 6, 13, 3), datetime(2026, 12, 7, 13, 0, tzinfo=timezone.utc), False),
+        # PDT: 05:00 PDT on Jul 4 is 12:00 UTC.
+        (datetime(2026, 7, 4, 12, 0), datetime(2026, 7, 5, 6, 59, tzinfo=timezone.utc), True),
+        (datetime(2026, 7, 4, 12, 0), datetime(2026, 7, 5, 7, 0, tzinfo=timezone.utc), False),
+    ],
+)
+def test_issued_today_compares_pacific_dates(pg, cutoff, now, issued):
+    _model_run(pg, pipeline.MODEL_VERSION, cutoff)
+    assert train.issued_on_issue_date(pg, now) is issued
+
+
+def test_issued_today_ignores_other_model_versions_and_the_baseline(pg):
+    cutoff = datetime(2026, 12, 7, 13, 3)
+    _model_run(pg, "xgboost-per-ride-v2", cutoff)
+    _model_run(pg, "seasonal-naive-v1", cutoff)
+    assert train.issued_on_issue_date(pg, datetime(2026, 12, 7, 20, 0, tzinfo=timezone.utc)) is False
+
+
 def test_train_deactivates_a_stale_ride_and_writes_it_no_forecast(pg, open_meteo):
     now = datetime.now(timezone.utc)
     _seed_training_data(pg, now)
