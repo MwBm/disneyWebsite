@@ -148,7 +148,6 @@ def test_same_weekday_lags_are_the_last_two_same_weekdays_before_the_issue_date(
     lags = _lags(_grid(waits), target, 14)
     assert lags["same_weekday_1"] == 20  # two weeks back: the latest before the issue date
     assert lags["same_weekday_2"] == 30
-    assert lags["horizon_days"] == 9
 
 
 def test_a_closed_same_weekday_is_nan_not_skipped_and_not_zero():
@@ -307,12 +306,14 @@ def test_feature_matrix_has_every_feature_in_order_as_float32():
     assert row["hour"] == 14 and row["weekday"] == ISSUE.weekday() and row["month"] == 12
     assert row["tier"] == 3 and row["has_special_event"] == 1 and row["temp_range"] == 20
     assert not any(name.endswith(("_x_weekday", "_x_weekend", "_x_school_break")) for name in FEATURE_NAMES)
-    assert row["same_weekday_1"] == 30 and row["seasonal_naive"] == 30 and row["horizon_days"] == 0
+    assert row["same_weekday_1"] == 30 and row["seasonal_naive"] == 30
 
 
 def test_feature_names_are_unique_and_the_issue_features_are_present():
     assert len(set(FEATURE_NAMES)) == len(FEATURE_NAMES)
-    assert {"horizon_days", "same_weekday_1", "same_weekday_2", "recent_mean_7d", "recent_std_7d", "seasonal_naive"} <= set(FEATURE_NAMES)
+    assert {"same_weekday_1", "same_weekday_2", "recent_mean_7d", "recent_std_7d", "seasonal_naive"} <= set(FEATURE_NAMES)
+    # A global model learned drift from horizon_days (P5); the lags' ages carry the horizon instead.
+    assert "horizon_days" not in FEATURE_NAMES
     # Dropped in P3: they cannot be known for a future slot.
     assert not {"pct_rides_open", "is_headliner_open", "lag_7d_wait", "rolling_7d_mean"} & set(FEATURE_NAMES)
 

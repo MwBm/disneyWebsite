@@ -90,7 +90,7 @@ FEATURE_NAMES: list[str] = [
     # Weather
     "temp_high", "temp_range", "is_rainy", "precip_mm", "is_extreme_heat",
     # Issue-date features
-    "horizon_days", "same_weekday_1", "same_weekday_2", "recent_mean_7d", "recent_std_7d", "seasonal_naive",
+    "same_weekday_1", "same_weekday_2", "recent_mean_7d", "recent_std_7d", "seasonal_naive",
 ]
 
 RideKey = tuple[int, int]
@@ -277,7 +277,6 @@ def issue_lag_features(grid: WaitGrid, rows: IssueRows) -> dict[str, np.ndarray]
     # One value has no spread to measure; 0 would claim a perfectly steady ride.
     recent_std[recent_count < 2] = np.nan
     return {
-        "horizon_days": horizon.astype(float),
         "same_weekday_1": grid.gather(rows.ride_idx, rows.target_day - 7 * weeks_back, rows.hour),
         "same_weekday_2": grid.gather(rows.ride_idx, rows.target_day - 7 * (weeks_back + 1), rows.hour),
         "recent_mean_7d": recent_mean,

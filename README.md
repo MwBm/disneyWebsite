@@ -2,14 +2,14 @@
 
 [![CI](https://github.com/MwBm/disneyWebsite/actions/workflows/ci.yml/badge.svg)](https://github.com/MwBm/disneyWebsite/actions/workflows/ci.yml)
 
-Crowd-level predictor, per-ride wait-time forecaster and accuracy tracker for Disneyland and Disney California Adventure. Live wait times are collected from queue-times.com every 30 minutes, per-ride XGBoost models retrain nightly and precompute 30 days of forecasts, and Groq writes optional planning tips and powers the chat assistant. Groq never changes a crowd score.
+Crowd-level predictor, per-ride wait-time forecaster and accuracy tracker for Disneyland and Disney California Adventure. Live wait times are collected from queue-times.com every 30 minutes, one LightGBM model over every ride retrains daily before the parks open and precomputes 30 days of forecasts, and Groq writes optional planning tips and powers the chat assistant. Groq never changes a crowd score.
 
 ## Stack
 
 | Layer              | Tech                                                                                 |
 | ------------------ | ------------------------------------------------------------------------------------ |
 | Frontend + API     | Next.js 16 (App Router, TypeScript) on Vercel                                        |
-| Data + ML pipeline | Python 3.11 + XGBoost on GitHub Actions (collect every 30 min, train daily, archive weekly) |
+| Data + ML pipeline | Python 3.11 + LightGBM on GitHub Actions (collect every 30 min, train daily, archive weekly) |
 | Database           | Supabase Postgres (Free plan), via Prisma 7 (web) and psycopg 3 (ml-service)         |
 | AI                 | Groq API; model IDs in [`src/lib/groq-models.ts`](src/lib/groq-models.ts)            |
 
@@ -116,8 +116,9 @@ GitHub Actions: train.yml (dispatched daily 05:00 Pacific by cron-job.org; guard
   └── ml-service/train.py
         ├── Every open hour from the HourlyWait view, one snapshot
         ├── Issue-date features: calendar, DateContext, weather, lags read only
-        │   before the run's date, seasonal naive (19 total; ml-service/features.py)
-        ├── XGBoost per (park, ride), 10 horizons per open hour, issue-date walk-forward CV
+        │   before the run's date, seasonal naive (18 total; ml-service/features.py)
+        ├── One LightGBM over every ride (ride + park categorical), 10 horizons per
+        │   open hour, issue-date walk-forward CV
         └── Upsert 30 days of DailyForecast slots, RideDayForecast + ParkDayForecast
             projections, RideCatalog, ModelRun and ForecastEvaluation
 

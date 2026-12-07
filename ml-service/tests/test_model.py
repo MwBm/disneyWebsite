@@ -1,4 +1,4 @@
-"""Per-ride models, predictions, headliners and the crowd score (model.py).
+"""The wait model, predictions, headliners and the crowd score (model.py).
 
 Feature construction is tested in test_features.py; parity and leakage in
 test_parity.py and test_leakage.py.
@@ -28,7 +28,6 @@ from model import (
     _calibrated_crowd_score,
     _compute_crowd_score,
     _crowd_index,
-    _train_ride_model,
     build_crowd_calibration,
     predict_waits,
     resolve_headliner_ids,
@@ -62,10 +61,10 @@ def _trained(waits, cross_validate=True, before=None):
 # Training
 # ---------------------------------------------------------------------------
 
-def test_a_ride_with_enough_open_hours_gets_an_xgboost_model():
+def test_a_ride_with_enough_open_hours_gets_the_learned_model():
     _, _, models = _trained(_waits(1, 30))  # 360 open hours
     tm = models[(16, 1)]
-    assert tm.model is not None
+    assert isinstance(tm.model, model.RideModel)
     assert 0 < tm.cv_mae_minutes and 0 <= tm.confidence <= 1
 
 
@@ -75,6 +74,19 @@ def test_min_samples_counts_open_hours_not_expanded_rows():
     assert len(training.y) == 192 * len(TRAINING_HORIZONS) > MIN_SAMPLES
     assert models[(16, 1)].model is None
     assert models[(16, 1)].confidence == FALLBACK_CONFIDENCE and models[(16, 1)].cv_mae_minutes == 0.0
+
+
+def test_a_small_ride_falls_back_while_the_others_share_the_model():
+    waits = _waits(1, 30)
+    waits.update(_waits(2, 16))
+    _, _, models = _trained(waits)
+    assert isinstance(models[(16, 1)].model, model.RideModel) and models[(16, 2)].model is None
+
+
+def test_only_fallback_rides_fit_nothing(monkeypatch):
+    monkeypatch.setattr(model, "_fit", lambda X, y: pytest.fail("no ride has enough hours to fit"))
+    _, _, models = _trained(_waits(1, 16))
+    assert models[(16, 1)].model is None
 
 
 def test_hour_means_and_global_mean_come_from_hours_before_the_cutoff():
@@ -93,11 +105,27 @@ def test_a_ride_with_no_open_hour_before_the_cutoff_gets_no_model():
     assert (16, 1) in models and (16, 2) not in models
 
 
-def test_the_same_ride_id_in_two_parks_trains_two_independent_models():
+def _predict_next_day(grid, models, key, hour=14):
+    i = grid.ride_index[key]
+    rows = issue_rows([i], [grid.n_days], [hour], [grid.n_days])
+    return int(predict_waits(models[key], feature_matrix(grid, rows, _no_context), rows.hour)[0])
+
+
+def test_the_same_ride_id_in_two_parks_is_two_rides():
     waits = _waits(1, 30, park_id=16, base=10)
     waits.update(_waits(1, 30, park_id=17, base=80))
-    _, _, models = _trained(waits)
+    grid, _, models = _trained(waits)
     assert models[(16, 1)].global_mean < 40 < models[(17, 1)].global_mean
+    assert models[(16, 1)].model.ride_idx != models[(17, 1)].model.ride_idx
+    assert _predict_next_day(grid, models, (16, 1)) < 40 < _predict_next_day(grid, models, (17, 1))
+
+
+def test_rides_share_one_fit_but_keep_their_own_level():
+    waits = _waits(1, 30, base=10)
+    waits.update(_waits(2, 30, base=70))
+    grid, _, models = _trained(waits, cross_validate=False)
+    assert models[(16, 1)].model.booster is models[(16, 2)].model.booster
+    assert _predict_next_day(grid, models, (16, 1)) < 40 < _predict_next_day(grid, models, (16, 2))
 
 
 def test_ride_keys_limit_which_rides_are_trained():
@@ -106,6 +134,29 @@ def test_ride_keys_limit_which_rides_are_trained():
     grid = WaitGrid.from_waits(waits)
     training = build_training_set(grid, _no_context)
     assert set(train_ride_models(grid, training, grid.n_days, [(16, 2), (16, 99)])) == {(16, 2)}
+
+
+def test_rides_outside_ride_keys_never_reach_the_fit(monkeypatch):
+    waits = _waits(1, 30)
+    waits.update(_waits(2, 30, base=500))
+    seen = []
+    real_fit = model._fit
+    monkeypatch.setattr(model, "_fit", lambda X, y: seen.append(float(y.max())) or real_fit(X, y))
+    grid = WaitGrid.from_waits(waits)
+    train_ride_models(grid, build_training_set(grid, _no_context), grid.n_days, [(16, 1)], cross_validate=False)
+    assert seen and max(seen) < 500
+
+
+def test_training_is_deterministic():
+    waits = _waits(1, 30)
+    waits.update(_waits(2, 30, base=50))
+    first_grid, _, first = _trained(waits, cross_validate=False)
+    second_grid, _, second = _trained(waits, cross_validate=False)
+    for key in first:
+        i = first_grid.ride_index[key]
+        rows = issue_rows([i] * len(HOURS), [first_grid.n_days] * len(HOURS), list(HOURS), [first_grid.n_days] * len(HOURS))
+        X = feature_matrix(first_grid, rows, _no_context)
+        np.testing.assert_array_equal(first[key].model.predict(X), second[key].model.predict(X))
 
 
 def test_without_cross_validation_only_the_final_model_is_fitted(monkeypatch):
@@ -117,54 +168,69 @@ def test_without_cross_validation_only_the_final_model_is_fitted(monkeypatch):
     assert models[(16, 1)].confidence == FALLBACK_CONFIDENCE and models[(16, 1)].cv_mae_minutes == 0.0
 
 
-def test_cross_validation_fits_one_model_per_fold_plus_the_final_one(monkeypatch):
+def test_cross_validation_fits_one_model_per_fold_plus_the_final_one_however_many_rides(monkeypatch):
     fits = []
     real_fit = model._fit
     monkeypatch.setattr(model, "_fit", lambda X, y: fits.append(len(y)) or real_fit(X, y))
-    _trained(_waits(1, 30))
+    waits = _waits(1, 30)
+    waits.update(_waits(2, 30))
+    _trained(waits)
     assert len(fits) == model.WALK_FORWARD_SPLITS + 1
     assert fits[-1] == max(fits)  # the final fit sees every row
 
 
-def test_cv_mae_is_the_mean_across_folds(monkeypatch):
-    grid = WaitGrid.from_waits(_waits(1, 30))
+class _Constant:
+    def __init__(self, value):
+        self.value = value
+
+    def predict(self, X):
+        return np.full(len(X), self.value)
+
+
+def test_cv_mae_is_each_rides_mean_across_folds_over_its_own_rows(monkeypatch):
+    waits = _waits(1, 30, base=10)
+    waits.update(_waits(2, 30, base=60))
+    grid = WaitGrid.from_waits(waits)
     training = build_training_set(grid, _no_context)
-
-    class Constant:
-        def __init__(self, value):
-            self.value = value
-
-        def predict(self, X):
-            return np.full(len(X), self.value)
-
     values = iter([0.0, 10.0, 20.0, 30.0, 0.0])
-    monkeypatch.setattr(model, "_fit", lambda X, y: Constant(next(values)))
-    rows = training.ride_slice(0, grid.n_days)
-    folds = model.issue_date_folds(training.rows.target_day[rows], training.rows.issue_day[rows], model.WALK_FORWARD_SPLITS)
-    expected = np.mean([np.mean(np.abs(v - training.y[rows][val])) for v, (_, val) in zip([0.0, 10.0, 20.0, 30.0], folds)])
-    _, _, cv_mae = _train_ride_model(training, rows, 30.0)
-    assert cv_mae == pytest.approx(expected)
+    monkeypatch.setattr(model, "_fit", lambda X, y: _Constant(next(values)))
+    models = train_ride_models(grid, training, grid.n_days)
+
+    index = np.arange(len(training.y))
+    folds = model.issue_date_folds(training.rows.target_day[index], training.rows.issue_day[index], model.WALK_FORWARD_SPLITS)
+    for key in [(16, 1), (16, 2)]:
+        i = grid.ride_index[key]
+        expected = np.mean([
+            np.mean(np.abs(v - training.y[val][training.rows.ride_idx[val] == i]))
+            for v, (_, val) in zip([0.0, 10.0, 20.0, 30.0], folds)
+        ])
+        assert models[key].cv_mae_minutes == pytest.approx(expected)
+    assert models[(16, 1)].cv_mae_minutes != models[(16, 2)].cv_mae_minutes
 
 
-def test_no_cv_folds_does_not_yield_maximum_confidence():
+def test_no_validation_evidence_does_not_yield_maximum_confidence():
     """Zero validation evidence must not report confidence 1.0."""
-    grid = WaitGrid.from_waits({(16, 1, DAY0, 10): HourlyWait(40.0, 2)})
-    training = build_training_set(grid, _no_context)
-    _, confidence, cv_mae = _train_ride_model(training, training.ride_slice(0, grid.n_days), 40.0)
-    assert confidence == pytest.approx(FALLBACK_CONFIDENCE)
-    assert cv_mae == 0.0
+    assert model._confidence([], 40.0) == (FALLBACK_CONFIDENCE, 0.0)
+
+
+def test_confidence_comes_from_the_cv_error_relative_to_the_mean():
+    assert model._confidence([5.0, 15.0], 40.0) == (pytest.approx(0.75), 10.0)
+    assert model._confidence([1.0], 0.0) == (0.0, 1.0)  # a zero mean counts as one minute
 
 
 def test_confidence_is_bounded_even_when_cv_error_exceeds_the_mean(monkeypatch):
-    class Wild:
-        def predict(self, X):
-            return np.full(len(X), 1000.0)
+    monkeypatch.setattr(model, "_fit", lambda X, y: _Constant(1000.0))
+    _, _, models = _trained(_waits(1, 30))
+    assert models[(16, 1)].confidence == 0.0 and models[(16, 1)].cv_mae_minutes > 30
 
-    monkeypatch.setattr(model, "_fit", lambda X, y: Wild())
-    grid = WaitGrid.from_waits(_waits(1, 30))
-    training = build_training_set(grid, _no_context)
-    _, confidence, cv_mae = _train_ride_model(training, training.ride_slice(0, grid.n_days), 30.0)
-    assert confidence == 0.0 and cv_mae > 30
+
+def test_ride_columns_are_the_park_and_the_rides_grid_index():
+    grid = WaitGrid.from_waits({(16, 5, DAY0, 9): HourlyWait(1.0, 1), (17, 5, DAY0, 9): HourlyWait(1.0, 1)})
+    X = np.zeros((2, len(FEATURE_NAMES)), dtype=np.float32)
+    out = model.with_ride_columns(X, grid, np.array([1, 0]))
+    assert out.dtype == np.float32 and out.shape == (2, len(model.MODEL_COLUMNS))
+    assert out[:, -2:].tolist() == [[17.0, 1.0], [16.0, 0.0]]
+    assert model.MODEL_COLUMNS[-2:] == ["park_id", "ride_code"]
 
 
 # ---------------------------------------------------------------------------
@@ -203,7 +269,7 @@ def test_the_fallback_predicts_the_hour_mean_then_the_global_mean():
 def test_no_rows_predict_nothing_without_calling_the_model():
     class Exploding:
         def predict(self, X):
-            raise AssertionError("XGBoost reads a (0,) array as one column; never call it with no rows")
+            raise AssertionError("never call the model with no rows")
 
     tm = TrainedModel(Exploding(), 0.5, 1.0, {}, 0)
     assert predict_waits(tm, np.empty((0, len(FEATURE_NAMES)), dtype=np.float32), np.empty(0)).size == 0

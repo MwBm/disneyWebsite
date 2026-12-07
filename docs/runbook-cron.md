@@ -76,7 +76,7 @@ Runs `python train.py --once-per-day`, logged as `CollectRun.job = 'train'`:
 1. Build 30 Pacific days of forecast slots
 2. In one `REPEATABLE READ` snapshot, read every open hour from the `HourlyWait` view (raw and archived hours alike)
 3. Build issue-date features from the park days before today: every open hour × 10 horizons, with `DateContext` and weather as known on each row's issue date
-4. Train one XGBoost model per (park, ride) with issue-date walk-forward CV and record a `ModelRun` (with phase `timings`)
+4. Train one LightGBM model over every ride with issue-date walk-forward CV and record a `ModelRun` (with phase `timings`)
 5. Upsert `DailyForecast`, `RideCatalog`, `RideDayForecast`, `ParkDayForecast` and `ForecastEvaluation`
 
 Details: [runbook-ml-service.md](runbook-ml-service.md#forecasting-trainpy--pipelinegenerate_forecasts).

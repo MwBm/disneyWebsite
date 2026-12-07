@@ -3,14 +3,14 @@
 Single-shot Python jobs run from GitHub Actions; there is no HTTP server.
 
 - `collect.py` runs every 30 minutes and only records live waits.
-- `train.py` runs daily, trains per-ride XGBoost models and writes every forecast row: `DailyForecast` slots plus the `RideDayForecast` and `ParkDayForecast` projections the website reads.
+- `train.py` runs daily, trains one LightGBM model over every ride and writes every forecast row: `DailyForecast` slots plus the `RideDayForecast` and `ParkDayForecast` projections the website reads.
 - `archive.py` runs weekly, rolls old raw rows up into hourly buckets and applies every table's retention.
 
 ---
 
 ## Local Setup
 
-CI and the workflows use Python 3.11; the pinned `numpy`/`xgboost` versions may not install on newer Pythons.
+CI and the workflows use Python 3.11; the pinned `numpy`/`lightgbm` versions may not install on newer Pythons.
 
 ```bash
 cd ml-service
@@ -24,7 +24,7 @@ python train.py     # writes the 30-day forecast window
 
 Jobs use `DATABASE_URL`, falling back to `DIRECT_URL`. `common.normalize_db_url` strips the Prisma-only query parameters (`pgbouncer`, `connection_limit`, `pool_timeout`, `schema`), so one secret works for both Prisma and psycopg. Supabase's direct host is IPv6-only; from a network without IPv6, use the pooler.
 
-**Mac note:** XGBoost requires OpenMP. If you get a `libxgboost.dylib` load error, run `brew install libomp`.
+**Mac note:** LightGBM requires OpenMP. If you get a `lib_lightgbm.dylib` load error, run `brew install libomp`.
 
 ---
 
@@ -38,7 +38,7 @@ Jobs use `DATABASE_URL`, falling back to `DIRECT_URL`. `common.normalize_db_url`
 | `check_freshness.py` | Daily monitor run from freshness.yml; writes nothing. See [runbook-cron.md](runbook-cron.md#freshnessyml-forecast-freshness) |
 | `pipeline.py` | The nightly job: history reads, the stale-ride rule, date contexts, forecast slots, model and baseline evaluations, and every forecast-side write |
 | `features.py` | Issue-date features, one implementation for training, the nightly job and the backtest: the `HourlyWait` read, the dense (ride, park day, hour) wait grid, training rows per horizon, issue-date CV folds and the seasonal-naive values |
-| `model.py` | `train_ride_models`, `predict_waits`, headliners and crowd-score calibration: XGBoost per ride |
+| `model.py` | `train_ride_models`, `predict_waits`, headliners and crowd-score calibration: one LightGBM model over every ride |
 | `baseline.py` | Seasonal-naive baseline (the same `features.seasonal_naive_values` the model uses as a feature); the nightly job records it beside the model |
 | `backtest.py` | Read-only rolling-origin backtest CLI: replays the nightly job at past issue times and scores the model and the baseline per horizon |
 | `date_context.py` | What the model may know about a park date: training contexts (observed weather), the backtest's as-of-issue contexts, and context coverage |
@@ -72,7 +72,7 @@ It never reads from the database: at 48 runs a day, any read is multiplied again
 6. `train_ride_models(...)`: one model per (park, ride). If no model trains at all (for example, no open hour anywhere for a week, which means collection is down), raise, so an empty forecast is never reported as a success
 7. Fetch `DateContext` for the slots and measure context coverage: the share of training (park, day)s, and of slots in the next 7 park days, with a known tier and known weather. Below 90% for the next 7 days logs a WARNING naming the sync workflow
 8. `create_model_run()`: one `ModelRun` row with the model and feature versions, aggregate CV metrics, `staleRideCount`, `contextCoverage` (`{"training": {n, tier, weather}, "serving": {n, tier, weather}}`) and `timings` (seconds for `load`, `features` and `fit`; `write` is added at the end)
-9. `forecast_slots(...)`: one feature row per ride × (park day, hour) issued today, one XGBoost call per ride; both half-hour slots of an hour share its prediction. One crowd score per slot per park
+9. `forecast_slots(...)`: one feature row per ride × (park day, hour) issued today, one model call per ride; both half-hour slots of an hour share its prediction. One crowd score per slot per park
 10. Writes, all upserts:
    - `DailyForecast` slots, `ON CONFLICT ("rideId", "forecastFor")`;
    - `RideCatalog`: every ride in every park in the history is marked inactive, then each active (non-stale) ride is upserted as active with its latest name. The website reads forecasts only for active rides, so a stale ride's older forecast rows stop showing without being deleted;
@@ -80,7 +80,7 @@ It never reads from the database: at 48 runs a day, any read is multiplied again
    - `ForecastEvaluation` rows for horizons of 0, 1, 3, 7, 14 and 28 days, with the day's 24 hourly predictions in `predictedHourly`, for the model and, under a second `ModelRun` (`seasonal-naive-v1`), for the baseline on the same rides and slots;
    - then, for every past target still missing one, the actual daily average and the open-hour errors (`maeHourlyOpen`, `maeDailyOpen`, the backtest's primary metrics) from the `HourlyWait` view (no retention cap, because the view includes archived hours).
 
-Run time: on Dec 2026 data (about 240k open hours, 2.4M training rows) loading and building features takes about 40 s, and fitting about 1 s per ride per fit (five fits per ride with CV), well inside train.yml's 20-minute timeout. `ModelRun.metrics.timings` records each run's phases; check it if the timeout ever gets close.
+Run time: on Dec 2026 data (about 240k open hours, 2.1M training rows for 50 rides) loading and building features takes under 10 s, and the five LightGBM fits (four CV folds and the final model) about 35 s on 4 threads, at a peak of about 1.8 GB: well inside train.yml's 20-minute timeout. `ModelRun.metrics.timings` records each run's phases; check it if the timeout ever gets close.
 
 cron-job.org dispatches train.yml at 05:00 Pacific (`common.TRAIN_LOCAL_TIME`), before the parks open, so each run writes all of its issue day plus the next 29 days. train.yml's GitHub schedule is a guarded fallback: GitHub started scheduled runs 7–12 hours late from late October to early December 2026, anywhere from the previous evening to the next afternoon, which made `same_day` cover a different part of the day each run. `--once-per-day` makes the fallback a no-op once today's forecasts exist; see [runbook-cron.md](runbook-cron.md#trainyml-daily-model-training). `ModelRun.trainingCutoff` records when each run really started.
 
@@ -118,7 +118,7 @@ One transaction; the archive itself is one statement that reads back two counts:
 A forecast issued on a park date (the **issue date**) may read only park days **before** it: a run starts before the park opens, when the issue date has no complete hour yet. Every wait feature is defined relative to the issue date, not to the target, so a 14-day-ahead row's "last same weekday" is two weeks old, exactly as it is in production.
 
 - **The grid.** `WaitGrid` pivots `HourlyWait` into a dense float array (ride × park day × park hour), `NaN` where a ride was closed or nothing was recorded. Features are array lookups at day offsets, so 2.4M training rows build in seconds. Closed is never 0 minutes.
-- **Training rows.** Every observed open hour becomes one row per `TRAINING_HORIZONS` entry (0, 1, 2, 3, 5, 7, 10, 14, 21, 28 days), issued that many days before the target, with `horizon_days` as a feature. The model therefore learns how much the issue-date lags are worth at each horizon instead of being trained on target-anchored lags it never gets at serving time (P2's systematic long-horizon bias).
+- **Training rows.** Every observed open hour becomes one row per `TRAINING_HORIZONS` entry (0, 1, 2, 3, 5, 7, 10, 14, 21, 28 days), issued that many days before the target. The model therefore learns from the lags it really has at each horizon (a 28-day row's last same weekday is five weeks old) instead of from target-anchored lags it never gets at serving time (P2's systematic long-horizon bias). The horizon itself is **not** a feature: a model over every ride learned "28 days out means waits will have risen" from rows straddling a level change (see [model decisions](#model-decisions-p5-dec-2026)).
 - **Serving rows.** `serving_rows(grid, rides, targets, issue_date)` builds the same row for a future slot. `tests/test_parity.py` checks that a training row equals the serving row issued `h` days earlier, bit for bit, on the nightly grid (`history_grid`), the backtest's full grid and a minimal grid.
 - **Leakage.** `tests/test_leakage.py` replaces everything from the issue date on with 999-minute waits and requires identical output on every path: features, baseline, training rows, CV folds, the backtest and the nightly job.
 
@@ -126,17 +126,31 @@ A forecast issued on a park date (the **issue date**) may read only park days **
 
 `train_ride_models(grid, training, before_day, ride_keys, cross_validate=True)`:
 
-- One model per `(park_id, ride_id)`, trained on the rows whose target day is before `before_day` (the issue date); `generate_forecasts` has already removed stale rides
+- Uses the rows whose target day is before `before_day` (the issue date); `generate_forecasts` has already removed stale rides
 - A ride with fewer than `MIN_SAMPLES` (200) **open hours** (not expanded rows) falls back to per-hour mean waits, with confidence `FALLBACK_CONFIDENCE` (0.3)
-- Otherwise it runs issue-date walk-forward CV (`issue_date_folds`, 4 folds) to get `cv_mae_minutes`, then fits on all of the ride's rows. The distinct target days are cut into consecutive blocks; fold *k* trains on rows whose **target** is before block *k* and validates on rows **issued** inside it, so a 28-day-ahead validation row is scored by a model that saw nothing after its issue date
-- `XGBRegressor(n_estimators=100, max_depth=5, learning_rate=0.1, subsample=0.8, colsample_bytree=0.8, random_state=42, n_jobs=1)`
+- Every other ride's rows go into **one** LightGBM model. `with_ride_columns` appends two categorical columns: `park_id` and `ride_code`, the ride's index in the grid, so the same queue-times ride ID in two parks stays two rides. Each ride gets a `RideModel`, the shared booster seen from that ride: its `predict(X)` takes the usual `FEATURE_NAMES` columns
+- `lightgbm.train` with `objective="l1"` (the metric everywhere is MAE), 400 rounds, `learning_rate=0.05`, `num_leaves=63`, `min_data_in_leaf=200`, feature and row subsampling 0.8, `lambda_l2=1`, `cat_smooth=10`, `seed=42`, `deterministic=True`, 4 threads: a rerun on the same data gives the same forecasts
+- CV: issue-date walk-forward over all rows (`issue_date_folds`, 4 folds). The distinct target days are cut into consecutive blocks; fold *k* trains on rows whose **target** is before block *k* and validates on rows **issued** inside it, so a 28-day-ahead validation row is scored by a model that saw nothing after its issue date. A ride's `cv_mae_minutes` is its mean MAE over the folds that validate it, on its own rows. Then the final model is fitted on every row
 - Returns `Dict[(park_id, ride_id), TrainedModel]` (`model`, `confidence`, `cv_mae_minutes`, `hour_means`, `global_mean`). `hour_means` and `global_mean` come from the ride's open hours, not the expanded rows
 
-**Confidence** = `clip(1 − cv_mae / max(global_mean, 1), 0, 1)`. If no CV fold was possible, it is 0.3, never 1.0.
+**Confidence** = `clip(1 − cv_mae / max(global_mean, 1), 0, 1)`. If no CV fold validates the ride, it is 0.3, never 1.0.
+
+#### Model decisions (P5, Dec 2026)
+
+Same 44 origins and paired, origin-resampled comparison as the [feature decisions](#feature-decisions-p4-dec-2026), against the per-ride XGBoost of P4:
+
+| Model | Δ hourly_open MAE (min), mean of 6 horizons | Synthetic test |
+|---|---|---|
+| One LightGBM over every ride, L1, with `horizon_days` | −0.42 [−0.53, −0.31] | **Fails** at h28: bias +2.3 |
+| One LightGBM, Tweedie (power 1.3), with `horizon_days` | −0.36 [−0.47, −0.25] | Fails at h28 |
+| **One LightGBM, L1, without `horizon_days`** (shipped) | **−0.42 [−0.53, −0.32]**; h0 5.83, h1 6.07, h3 6.16, h7 6.20, h14 6.52, h28 6.24 against the baseline's 6.67, 6.62, 6.73, 6.99, 7.12, 7.18 (rerun from the committed code) | Passes: h28 bias −0.01 |
+| Two-stage: park-day level (LightGBM) × the ride's hourly share of it | −0.01 [−0.23, +0.21]; h28 +0.84 worse | — |
+
+With `horizon_days`, the global model learned from rows straddling the synthetic world's level shift that a 28-day gap means waits rise, and extrapolated it. Without it, real-data accuracy is unchanged (+0.00 [−0.05, +0.05]); the lags' own ages tell the model how stale they are. Regularizing harder (`num_leaves=15`, `min_data_in_leaf=1000`, or `lambda_l2=10`) did not remove the bias. Quantile intervals were not added: nothing stores or shows an interval yet, and confidence stays the per-ride CV score.
 
 **Headliners:** `headlinerRideIds` in `ride-config.json` when set; otherwise the top quartile of rides by mean open hourly wait (ties broken by ride ID).
 
-### Features (19, in `FEATURE_NAMES` order)
+### Features (18, in `FEATURE_NAMES` order)
 
 | Feature | Notes |
 |---|---|
@@ -153,12 +167,11 @@ A forecast issued on a park date (the **issue date**) may read only park days **
 | `is_rainy` | 1.0 if precipitation ≥ 2.5 mm; `NaN` if unknown |
 | `precip_mm` | Total precipitation, mm; `NaN` if unknown |
 | `is_extreme_heat` | 1.0 if `temp_high` > 95°F; `NaN` if unknown |
-| `horizon_days` | Target day − issue date |
 | `same_weekday_1`, `same_weekday_2` | Same ride and hour on the last and second-to-last same weekday **before the issue date** (`target − 7·(h//7 + 1)` and one week earlier); `NaN` if closed then, never skipped to an older week |
 | `recent_mean_7d`, `recent_std_7d` | Same ride and hour over the 7 days before the issue date; `NaN` for an empty window, and the std is `NaN` with fewer than 2 values |
 | `seasonal_naive` | The seasonal-naive baseline's value for the row (see [below](#seasonal-naive-baseline-baselinepy)): the model learns a correction to the yardstick |
 
-Unknown waits are `NaN`, which XGBoost handles as missing rather than as a zero-minute wait. The matrix is float32 and built in chunks of 250k rows to bound memory.
+Unknown waits are `NaN`, which LightGBM handles as missing rather than as a zero-minute wait. The matrix is float32 and built in chunks of 250k rows to bound memory.
 
 #### Feature decisions (P4, Dec 2026)
 
@@ -174,7 +187,7 @@ Each candidate was backtested against the P3 feature set on the same 44 origins 
 
 ### Date context
 
-An unknown value is `NaN`, never a stand-in default; XGBoost learns a missing-value branch. Before `FEATURE_VERSION` `…-v2`, a missing `DateContext` silently became tier 0, 75°F and "not a holiday", which the model could not tell from real values. That mattered: the sync ran only monthly until late November 2026 and failed every day from Nov 23 to Dec 6, so DCA had context for 1 of 554 open days.
+An unknown value is `NaN`, never a stand-in default; the model learns a missing-value branch. Before `FEATURE_VERSION` `…-v2`, a missing `DateContext` silently became tier 0, 75°F and "not a holiday", which the model could not tell from real values. That mattered: the sync ran only monthly until late November 2026 and failed every day from Nov 23 to Dec 6, so DCA had context for 1 of 554 open days.
 
 | Value | Training rows (days that happened) | Nightly forecast slots |
 |---|---|---|
@@ -203,7 +216,7 @@ It requests one calendar year per call and upserts, so reruns are safe. Days the
 ### Prediction
 
 `predict_waits(tm, X, hours)` predicts every row for one ride in one call.
-- A fallback ride (no XGBoost model) gets its per-hour mean wait, or its overall mean for an hour it has never seen.
+- A fallback ride (no learned model) gets its per-hour mean wait, or its overall mean for an hour it has never seen.
 - Predictions are clipped to 0–300 minutes and **rounded** to whole minutes (before P3 they were truncated, about half a minute low on average).
 - No rows return an empty array; mismatched rows and hours, or a matrix with the wrong number of columns, raise `ValueError`.
 

@@ -453,7 +453,7 @@ def test_the_model_run_is_labelled_with_the_current_versions(fake_db):
     conn, _ = _run(fake_db)
     run = [s for s in conn.statements if 'INSERT INTO "ModelRun"' in s.sql][0]
     assert run.params[1:3] == (pipeline.MODEL_VERSION, pipeline.FEATURE_VERSION)
-    assert (pipeline.MODEL_VERSION, pipeline.FEATURE_VERSION) == ("xgboost-per-ride-v4", "issue-date-hourly-v4")
+    assert (pipeline.MODEL_VERSION, pipeline.FEATURE_VERSION) == ("lightgbm-global-v5", "issue-date-hourly-v5")
 
 
 def test_training_weather_is_observed_and_reads_only_up_to_the_issue_date(fake_db):

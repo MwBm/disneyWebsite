@@ -1,9 +1,10 @@
-"""Per-ride wait models and the crowd score.
+"""The wait model and the crowd score.
 
 Features come from features.py, the one builder shared by training, serving
-and the backtest. Each ride gets an XGBRegressor fitted on its expanded
-training rows (every open hour at every TRAINING_HORIZONS entry); a ride with
-fewer than MIN_SAMPLES open hours falls back to its hourly means. Everything
+and the backtest. One LightGBM model is fitted on every ride's expanded
+training rows (every open hour at every TRAINING_HORIZONS entry), with the
+ride and its park as categorical columns; a ride with fewer than MIN_SAMPLES
+open hours falls back to its hourly means. Everything
 per-hour (sample counts, hourly means, headliners, crowd calibration) comes
 from the unexpanded hourly waits, so the horizon expansion never multiplies
 them.
@@ -17,7 +18,7 @@ from datetime import date
 from typing import Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 import numpy as np
-import xgboost as xgb
+import lightgbm as lgb
 
 from features import FEATURE_NAMES, HourlyWaits, TrainingSet, WaitGrid, issue_date_folds
 from schemas import DateContext, RideForecast
@@ -49,7 +50,7 @@ CROWD_DAILY_SCORE_PERCENTILE: float = _config["crowdDailyScorePercentile"]
 HEADLINER_RIDE_IDS: frozenset = frozenset(_config.get("headlinerRideIds", []))
 
 class TrainedModel(NamedTuple):
-    model: Optional[xgb.XGBRegressor]  # None → use hour_means fallback
+    model: Optional["RideModel"]       # None → use hour_means fallback
     confidence: float                   # 0–1 derived from CV MAE; 0.3 for fallback rides
     cv_mae_minutes: float               # issue-date CV MAE in minutes; 0.0 for fallback
     hour_means: Dict[int, int]          # Pacific hour → mean open wait (fallback lookup)
@@ -65,21 +66,58 @@ class CrowdCalibration(NamedTuple):
 DEFAULT_CROWD_CALIBRATION = CrowdCalibration(DEFAULT_CROWD_CALIBRATION_ANCHORS)
 
 
-_XGB_PARAMS = dict(
-    n_estimators=100,
-    max_depth=5,
-    learning_rate=0.1,
-    subsample=0.8,
-    colsample_bytree=0.8,
-    random_state=42,
-    n_jobs=1,
+# One model over every ride (P5): the ride and its park are categorical
+# columns, so sparse rides borrow strength from the rest. L1 because the error
+# reported everywhere is MAE. deterministic + a fixed thread count make a rerun
+# on the same data give the same forecasts.
+LGB_THREADS = 4  # GitHub's ubuntu-latest runners have 4 vCPUs
+LGB_ROUNDS = 400
+_LGB_PARAMS = dict(
+    objective="l1",
+    learning_rate=0.05,
+    num_leaves=63,
+    min_data_in_leaf=200,
+    feature_fraction=0.8,
+    bagging_fraction=0.8,
+    bagging_freq=1,
+    lambda_l2=1.0,
+    cat_smooth=10,
+    seed=42,
+    deterministic=True,
+    force_row_wise=True,
+    num_threads=LGB_THREADS,
+    verbose=-1,
 )
+RIDE_COLUMNS = ["park_id", "ride_code"]
+MODEL_COLUMNS = FEATURE_NAMES + RIDE_COLUMNS
 
 
-def _fit(X: np.ndarray, y: np.ndarray) -> xgb.XGBRegressor:
-    model = xgb.XGBRegressor(**_XGB_PARAMS)
-    model.fit(X, y)
-    return model
+def with_ride_columns(X: np.ndarray, grid: WaitGrid, ride_idx: np.ndarray) -> np.ndarray:
+    """X with each row's park id and ride code (its index in grid.ride_keys) appended.
+
+    The code, not the queue-times ride id, keeps the same ride id in two parks
+    apart. It is only meaningful within one grid, which is all a model lives in.
+    """
+    park_ids = np.array([park_id for park_id, _ in grid.ride_keys], dtype=np.float32)
+    ride_idx = np.asarray(ride_idx)
+    return np.hstack([X, park_ids[ride_idx][:, None], ride_idx.astype(np.float32)[:, None]]).astype(np.float32, copy=False)
+
+
+def _fit(X: np.ndarray, y: np.ndarray) -> lgb.Booster:
+    data = lgb.Dataset(X, y, feature_name=MODEL_COLUMNS, categorical_feature=RIDE_COLUMNS, free_raw_data=True)
+    return lgb.train(_LGB_PARAMS, data, num_boost_round=LGB_ROUNDS)
+
+
+class RideModel:
+    """The global model as one ride sees it: predict() takes FEATURE_NAMES columns."""
+
+    def __init__(self, booster: lgb.Booster, grid: WaitGrid, ride_idx: int):
+        self.booster = booster
+        self.grid = grid
+        self.ride_idx = ride_idx
+
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        return self.booster.predict(with_ride_columns(X, self.grid, np.full(len(X), self.ride_idx)))
 
 
 def _hour_stats(hours: np.ndarray) -> tuple[int, Dict[int, int], int]:
@@ -96,32 +134,27 @@ def _hour_stats(hours: np.ndarray) -> tuple[int, Dict[int, int], int]:
     return count, hour_means, int(np.mean(hours[known]))
 
 
-def _train_ride_model(
-    training: TrainingSet,
-    rows: slice,
-    global_mean: float,
-    cross_validate: bool = True,
-) -> Tuple[xgb.XGBRegressor, float, float]:
-    """Issue-date walk-forward CV for an honest MAE, then a final fit on every row.
+def _fold_maes_by_ride(
+    X: np.ndarray, y: np.ndarray, ride_code: np.ndarray, target_day: np.ndarray, issue_day: np.ndarray,
+) -> Dict[int, List[float]]:
+    """Issue-date walk-forward CV of the global model: each ride's MAE in each fold it is validated in."""
+    by_ride: Dict[int, List[float]] = defaultdict(list)
+    for train, val in issue_date_folds(target_day, issue_day, WALK_FORWARD_SPLITS):
+        errors = np.abs(_fit(X[train], y[train]).predict(X[val]) - y[val])
+        codes = ride_code[val]
+        for code in np.unique(codes):
+            by_ride[int(code)].append(float(errors[codes == code].mean()))
+    return by_ride
 
-    Returns (model, confidence, cv_mae_minutes); cv_mae is the mean across
-    folds. With cross_validate=False, or when no fold is possible, the result
-    reports no CV evidence: FALLBACK_CONFIDENCE and 0.0.
-    """
-    X, y = training.X[rows], training.y[rows]
-    folds = issue_date_folds(training.rows.target_day[rows], training.rows.issue_day[rows], WALK_FORWARD_SPLITS) if cross_validate else []
-    fold_maes = [
-        float(np.mean(np.abs(_fit(X[train], y[train]).predict(X[val]) - y[val])))
-        for train, val in folds
-    ]
-    final_model = _fit(X, y)
+
+def _confidence(fold_maes: List[float], global_mean: float) -> Tuple[float, float]:
+    """(confidence, cv_mae_minutes); no validation evidence gives FALLBACK_CONFIDENCE, never 1.0."""
     if not fold_maes:
-        # No validation evidence at all. Deriving confidence from cv_mae=0.0
-        # would report 1.0, maximum confidence from nothing, into the UI.
-        return final_model, FALLBACK_CONFIDENCE, 0.0
+        # Deriving confidence from cv_mae=0.0 would report 1.0, maximum
+        # confidence from nothing, into the UI.
+        return FALLBACK_CONFIDENCE, 0.0
     cv_mae = float(np.mean(fold_maes))
-    confidence = float(np.clip(1.0 - cv_mae / max(global_mean, 1.0), 0.0, 1.0))
-    return final_model, confidence, cv_mae
+    return float(np.clip(1.0 - cv_mae / max(global_mean, 1.0), 0.0, 1.0)), cv_mae
 
 
 def train_ride_models(
@@ -131,14 +164,17 @@ def train_ride_models(
     ride_keys: Optional[Iterable[Tuple[int, int]]] = None,
     cross_validate: bool = True,
 ) -> Dict[Tuple[int, int], TrainedModel]:
-    """One model per (park, ride) from training rows with a target day before `before_day`.
+    """One global model over every ride, from training rows with a target day before `before_day`.
 
     `ride_keys` defaults to every ride in the grid; a ride with no open hour
-    before `before_day` gets no model. MIN_SAMPLES counts open hours, not
-    expanded rows.
+    before `before_day` gets no model, and a ride with fewer than MIN_SAMPLES
+    open hours (not expanded rows) gets its hourly means. The others share one
+    LightGBM model, each seen through a RideModel. cv_mae_minutes is the
+    ride's mean MAE across the issue-date folds that validate it.
     """
     keys = sorted(ride_keys) if ride_keys is not None else list(grid.ride_keys)
     result: Dict[Tuple[int, int], TrainedModel] = {}
+    modeled: List[Tuple[Tuple[int, int], int, Dict[int, int], int]] = []
     for key in keys:
         i = grid.ride_index.get(key)
         if i is None:
@@ -146,14 +182,27 @@ def train_ride_models(
         count, hour_means, global_mean = _hour_stats(grid.values[i, :max(0, before_day), :])
         if count == 0:
             continue
-        park_id, ride_id = key
         if count < MIN_SAMPLES:
-            logger.info("Park %d ride %d: fallback (only %d open hours, need %d)", park_id, ride_id, count, MIN_SAMPLES)
+            logger.info("Park %d ride %d: fallback (only %d open hours, need %d)", *key, count, MIN_SAMPLES)
             result[key] = TrainedModel(None, FALLBACK_CONFIDENCE, 0.0, hour_means, global_mean)
             continue
-        model, confidence, cv_mae = _train_ride_model(training, training.ride_slice(i, before_day), float(global_mean), cross_validate)
-        logger.info("Park %d ride %d: trained, CV MAE=%.1f min, confidence=%.2f", park_id, ride_id, cv_mae, confidence)
-        result[key] = TrainedModel(model, confidence, cv_mae, hour_means, global_mean)
+        modeled.append((key, i, hour_means, global_mean))
+    if not modeled:
+        return result
+
+    index = np.concatenate([np.arange(s.start, s.stop) for s in (training.ride_slice(i, before_day) for _, i, _, _ in modeled)])
+    ride_code = training.rows.ride_idx[index]
+    X = with_ride_columns(training.X[index], grid, ride_code)
+    y = training.y[index]
+    fold_maes = (
+        _fold_maes_by_ride(X, y, ride_code, training.rows.target_day[index], training.rows.issue_day[index])
+        if cross_validate else {}
+    )
+    booster = _fit(X, y)
+    for key, i, hour_means, global_mean in modeled:
+        confidence, cv_mae = _confidence(fold_maes.get(i, []), float(global_mean))
+        logger.info("Park %d ride %d: trained, CV MAE=%.1f min, confidence=%.2f", *key, cv_mae, confidence)
+        result[key] = TrainedModel(RideModel(booster, grid, i), confidence, cv_mae, hour_means, global_mean)
     return result
 
 

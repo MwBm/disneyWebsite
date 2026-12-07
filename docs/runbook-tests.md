@@ -161,8 +161,9 @@ python -m pytest tests/test_model.py -v
 `no_real_http` (autouse, every test including integration) replaces `httpx.get` with one that raises `NetworkBlocked`. That is not an httpx error, so code that tolerates network failures can't swallow an unstubbed fetch. `open_meteo` serves archive responses from `.days` (`{date: (high, low, precip)}`), or fails every request with `.status`, and records each request's query.
 
 ### `tests/test_model.py`
-- `train_ride_models`: a ride with enough open hours gets an XGBoost model; `MIN_SAMPLES` counts open hours, not expanded rows; hour means and the global mean come only from hours before the cutoff; a ride with no open hour before the cutoff gets no model; the same ride ID in two parks trains two models; `ride_keys` limits which rides train
-- CV: `cross_validate=False` fits only the final model; with CV, one fit per fold plus the final one; `cv_mae` is the mean across folds; zero folds never report confidence 1.0 (they fall back to `FALLBACK_CONFIDENCE`); confidence is bounded when CV error exceeds the mean
+- `train_ride_models`: a ride with enough open hours gets a `RideModel` on the shared booster, a small ride falls back while the others share the model, and only fallback rides fit nothing; `MIN_SAMPLES` counts open hours, not expanded rows; hour means and the global mean come only from hours before the cutoff; a ride with no open hour before the cutoff gets no model; the same ride ID in two parks is two rides (separate codes and levels); rides share one fit but keep their own level; `ride_keys` limits which rides train and other rides never reach the fit; training is deterministic
+- `with_ride_columns` appends the park ID and the grid index as float32
+- CV: `cross_validate=False` fits only the final model; with CV, one fit per fold plus the final one however many rides; each ride's `cv_mae` is its mean across folds over its own validation rows; no validation evidence never reports confidence 1.0 (it falls back to `FALLBACK_CONFIDENCE`); confidence is relative to the mean (a zero mean counts as one minute) and bounded when CV error exceeds it
 - `predict_waits`: whole minutes within 0–300, **rounded, not truncated**; the fallback predicts the hour mean, then the global mean; no rows never calls the model; mismatched rows and hours, and a matrix with the wrong columns, raise
 - Headliners: explicit config wins; otherwise the top quartile by mean wait, at least one, ties broken by ride ID; empty history gives none
 - Crowd score: calibration maps P50/P75/P90 anchors to 50/75/90 from daytime hours only, sparse history uses the config fallback, the index weights headliners without a ride-count factor, scores stay within 0–100, and the constants match `ride-config.json`
@@ -188,7 +189,7 @@ Train/serve parity, bit for bit, across DST changes, data gaps, a ride's refurbi
 Every path is run on clean history and on history where every hour from the issue date on is 999 minutes, and must give identical output: serving features at 8 horizons, the baseline, training rows before a day, each CV fold's training rows (poisoned from its validation block on) and the backtest at a 06:00 and a 22:17 origin. A first test checks that the poison really changes the grid. The nightly job's own poison test is in `test_pipeline.py`.
 
 ### `tests/test_synthetic_accuracy.py`
-An end-to-end accuracy check on synthetic history with a known level shift (about 13 s): at h14 and h28 the model's bias is under 1 minute and its MAE is at most 1.05× the seasonal-naive baseline at h7, h14 and h28, and every origin, ride and hour is scored. A control emulating P2's target-anchored lags must show the long-horizon bias, so the check cannot pass vacuously.
+An end-to-end accuracy check on synthetic history with a known level shift (about 40 s): at h14 and h28 the model's bias is under 1 minute and its MAE is at most 1.05× the seasonal-naive baseline at h7, h14 and h28, and every origin, ride and hour is scored. A control emulating P2's target-anchored lags must show the long-horizon bias, so the check cannot pass vacuously.
 
 ### `tests/test_collect.py`
 - **Egress guard**: `collect.main()` runs only the `WaitTimeRecord` upsert and the `CollectRun` insert, with no SELECT at all
@@ -201,7 +202,7 @@ An end-to-end accuracy check on synthetic history with a known level shift (abou
 - Contexts: `as_of_context_for` uses the stored tier with observed weather near the issue date and climatology beyond the forecast horizon, and `use_weather=False` drops weather; `stored_context_for` is what the sync wrote whatever the issue date; `fetch_day_contexts` asks for every park and day and reads nothing for nothing; `fetch_date_contexts` keeps a NULL tier or weather unknown
 - `history_grid` ends the day before the issue date, always covers the feature lookback, starts at the oldest hour
 - `forecast_slots`: both half-hour slots get their hour's prediction and the model's confidence; rides without a model are skipped and fallbacks are used; serving asks the stored context of each slot day
-- `generate_forecasts` reads nothing when there are no slots, raises when no model trains, sets `REPEATABLE READ` first, upserts one row per ride per slot without committing, writes evaluations with 24 hourly predictions (`None` before opening), records phase timings and the P3 versions, and reads observed weather only up to the issue date
+- `generate_forecasts` reads nothing when there are no slots, raises when no model trains, sets `REPEATABLE READ` first, upserts one row per ride per slot without committing, writes evaluations with 24 hourly predictions (`None` before opening), records phase timings and the current versions, and reads observed weather only up to the issue date
 - **Leakage guard**: nothing from the issue date on changes the nightly job's forecasts
 - `PARK_CLOSED_LOCAL_HOURS` matches `FORECAST_FIRST_LOCAL_HOUR` in `src/lib/forecast-queries.ts`
 

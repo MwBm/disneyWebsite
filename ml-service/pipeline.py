@@ -56,12 +56,15 @@ from weather import Weather, fetch_weather_observations
 logger = logging.getLogger(__name__)
 
 FORECAST_SLOTS_PER_DAY = 24 * 60 // WINDOW_MINUTES
-MODEL_VERSION = "xgboost-per-ride-v4"
+MODEL_VERSION = "lightgbm-global-v5"
 # v3: issue-date features (lags read only days before the issue date, horizon
 # rows, seasonal-naive feature), hourly open-only training rows from HourlyWait.
 # v4: the four interaction terms removed (P4 backtest: no worse, −0.01 min
 # hourly_open across horizons; trees find interactions themselves).
-FEATURE_VERSION = "issue-date-hourly-v4"
+# v5: horizon_days removed. With one model over every ride it learned "28 days
+# ahead means waits will have risen" from rows straddling a level change, and
+# the lags' own ages already tell it how stale they are (P5).
+FEATURE_VERSION = "issue-date-hourly-v5"
 EVALUATION_HORIZONS = {
     0: "same_day",
     1: "1_day",
@@ -367,7 +370,7 @@ def create_model_run(
     cv_maes = [float(model.cv_mae_minutes) for model in trained_models.values() if model.model is not None]
     metrics = {
         "rideModelCount": len(trained_models),
-        "xgboostModelCount": len(cv_maes),
+        "boostedRideCount": len([m for m in trained_models.values() if m.model is not None]),
         "meanCvMae": round(float(np.mean(cv_maes)), 3) if cv_maes else None,
         "staleRideCount": stale_ride_count,
         "contextCoverage": context_coverage_metrics,
