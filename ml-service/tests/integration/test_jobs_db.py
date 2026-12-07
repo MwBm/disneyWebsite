@@ -163,6 +163,30 @@ def test_train_writes_the_full_window_and_reruns_upsert_in_place(pg):
     assert runs[0][1] == first_count
 
 
+def test_train_deactivates_a_stale_ride_and_writes_it_no_forecast(pg):
+    now = datetime.now(timezone.utc)
+    _seed_training_data(pg, now)
+    # Ride 3 was open for two weeks, then closed for refurbishment 10 days ago.
+    for d in range(10, 25):
+        _insert_raw(pg, 3, now - timedelta(days=d), 45)
+    _insert_raw(pg, 3, now - timedelta(hours=2), 0, is_open=False)
+    # A previous run listed it as active.
+    pg.execute(
+        'INSERT INTO "RideCatalog" ("parkId", "rideId", "rideName", "landName", "isActive") '
+        "VALUES (16, 3, 'Ride 3', 'Land', true)"
+    )
+
+    assert train.main() == 0
+
+    active = dict(pg.execute('SELECT "rideId", "isActive" FROM "RideCatalog" ORDER BY "rideId"').fetchall())
+    assert active == {1: True, 2: True, 3: False}
+    assert _count(pg, "DailyForecast", '"rideId" = 3') == 0
+    assert _count(pg, "RideDayForecast", '"rideId" = 3') == 0
+    assert _count(pg, "DailyForecast", '"rideId" = 1') > 0
+    [metrics] = [row[0] for row in pg.execute('SELECT metrics FROM "ModelRun"').fetchall()]
+    assert metrics["staleRideCount"] == 1
+
+
 # ---------------------------------------------------------------------------
 # archive, end to end
 # ---------------------------------------------------------------------------

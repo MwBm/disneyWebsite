@@ -64,13 +64,14 @@ It never reads from the database: at 48 runs a day, any read is multiplied again
    - rows carry ride IDs only, and names come from one `DISTINCT ON` lookup (newest sighting across both tables);
    - archive moves rows between the two tables atomically, so there is no gap or overlap however late it runs;
    - about 14 MB per run.
-4. Drop excluded rides; attach `DateContext`, lag features and cross-ride features to each record; resolve headliners; build one crowd calibration per park
-5. `train_ride_models(history)`: one model per (park, ride). If no model trains at all, raise, so an empty forecast is never reported as a success
-6. `create_model_run()`: one `ModelRun` row with the model and feature versions and aggregate CV metrics
-7. Fetch `DateContext` and lag features for the slots; `predict_for_ride(...)`, one XGBoost call per ride; one crowd score per slot per park
-8. Writes, all upserts:
+4. Drop excluded rides, then drop stale rides: a (park, ride) with no **open** observation in the last `staleRideDays` days (`ride-config.json`, default 7, cutoff inclusive). Closed observations don't count, because queue-times keeps listing a ride through a refurbishment as closed. A stale ride's history is removed before anything else is derived from it, so it is not trained or forecast, stays inactive in `RideCatalog`, cannot be a headliner, and does not shift the crowd-calibration anchors (left in, a closed headliner would make the score read low for the whole refurbishment). A ride returns as soon as it posts one open observation
+5. Attach `DateContext`, lag features and cross-ride features to each record; resolve headliners; build one crowd calibration per park
+6. `train_ride_models(history)`: one model per (park, ride). If no model trains at all (for example, no open observation anywhere for a week, which means collection is down), raise, so an empty forecast is never reported as a success
+7. `create_model_run()`: one `ModelRun` row with the model and feature versions, aggregate CV metrics and `staleRideCount`
+8. Fetch `DateContext` and lag features for the slots (active rides only); `predict_for_ride(...)`, one XGBoost call per ride; one crowd score per slot per park
+9. Writes, all upserts:
    - `DailyForecast` slots, `ON CONFLICT ("rideId", "forecastFor")`;
-   - `RideCatalog`: every ride in the parks being trained is marked inactive, then each ride in this run's history is upserted as active with its latest name;
+   - `RideCatalog`: every ride in every park in the history is marked inactive, then each active (non-stale) ride is upserted as active with its latest name. The website reads forecasts only for active rides, so a stale ride's older forecast rows stop showing without being deleted;
    - `ParkDayForecast` (the 75th percentile of the day's slot crowd scores) and `RideDayForecast` (mean and max slot wait, mean confidence), one row per park/ride per day;
    - `ForecastEvaluation` rows for horizons of 0, 1, 3, 7, 14 and 28 days, then actual daily averages backfilled from the last 31 days of `WaitTimeRecord` for past target dates.
 
@@ -109,7 +110,7 @@ One transaction; the archive itself is one statement that reads back two counts:
 
 `train_ride_models(records)`:
 
-- Uses open records only, grouped by `(park_id, ride_id)`
+- Uses open records only, grouped by `(park_id, ride_id)`; `generate_forecasts` has already removed stale rides
 - A ride with fewer than `MIN_SAMPLES` (200) records falls back to per-hour mean waits, with confidence `FALLBACK_CONFIDENCE` (0.3)
 - Otherwise it runs expanding-window walk-forward CV (`TimeSeriesSplit`, 4 folds, every validation fold strictly after its training data) to get `cv_mae_minutes`, then fits on all of the ride's data
 - `XGBRegressor(n_estimators=100, max_depth=5, learning_rate=0.1, subsample=0.8, colsample_bytree=0.8, random_state=42, n_jobs=1)`

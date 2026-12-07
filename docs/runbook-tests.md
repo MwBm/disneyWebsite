@@ -110,7 +110,7 @@ Marked `integration` and deselected by default (`pytest.ini`). They cover what m
 - the `JobKind` enum cast;
 - archive bucketing across both DST transitions, merges, renames and the hour-aligned cutoff;
 - forecast retention;
-- the full `train.main()` on seeded data;
+- the full `train.main()` on seeded data, including a stale ride that a previous run had listed as active (deactivated, no forecast rows, counted in `staleRideCount`);
 - migration backfills applied to pre-existing rows;
 - the Data API lockdown under Supabase-like grants;
 - a check that every table has RLS.
@@ -172,6 +172,11 @@ python -m pytest tests/test_model.py -v
 - **Train/serve skew**: `compute_cross_ride_profile` imputes `pct_rides_open` from the training mean for that park hour, not a constant 1.0
 - Headliner resolution: explicit config wins; otherwise the top quartile by mean wait, ignoring closed records
 - `PARK_CLOSED_LOCAL_HOURS` matches `FORECAST_FIRST_LOCAL_HOUR` in `src/lib/forecast-queries.ts`
+
+### `tests/test_stale_rides.py`
+- `staleRideDays` comes from `ride-config.json` and must be a positive integer (rejects 0, negatives, floats, strings, `true`, missing)
+- `active_ride_keys`: inclusive cutoff, closed-only and never-open rides are stale, a brand-new ride and a ride back from refurbishment are active, the same ride ID is judged per park, naive and Pacific `now` work
+- `generate_forecasts`: a stale ride gets no slot, daily or evaluation rows, is not trained, stays inactive in the catalogue, has no lag lookup, is never a headliner, is left out of crowd calibration and does not move the crowd score (fixture has 120 daytime slots so real calibration anchors are used); a park whose rides are all stale is still deactivated; every ride stale raises; `staleRideCount` is recorded
 
 ### `tests/test_train.py`
 - `train.main()` exits non-zero without `DATABASE_URL` / `DIRECT_URL`

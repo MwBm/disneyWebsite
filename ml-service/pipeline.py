@@ -44,12 +44,16 @@ PARK_CLOSED_LOCAL_HOURS = frozenset(range(0, 8))
 _CONFIG_PATH = Path(__file__).resolve().parent / "../src/lib/ride-config.json"
 
 
+def _load_config(config_path: Path = _CONFIG_PATH) -> dict:
+    with config_path.open() as f:
+        return json.load(f)
+
+
 def load_excluded_rides(
     config_path: Path = _CONFIG_PATH,
 ) -> tuple[frozenset[tuple[int, int]], frozenset[tuple[int, str]]]:
     """Read the shared collection exclusions as park-scoped IDs and names."""
-    with config_path.open() as f:
-        config = json.load(f)
+    config = _load_config(config_path)
     return (
         frozenset(
             (int(park["id"]), int(ride_id))
@@ -65,6 +69,38 @@ def load_excluded_rides(
 
 
 EXCLUDED_RIDE_KEYS, EXCLUDED_RIDE_NAMES = load_excluded_rides()
+
+
+def parse_stale_ride_days(config: dict) -> int:
+    """`staleRideDays` from ride-config.json, which must be a positive whole number of days."""
+    value = config.get("staleRideDays")
+    # bool is an int subclass, so `true` would otherwise read as one day.
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"ride-config.json staleRideDays must be a positive integer, got {value!r}")
+    return value
+
+
+STALE_RIDE_DAYS = parse_stale_ride_days(_load_config())
+
+
+def active_ride_keys(
+    history: list[RideHistory],
+    now: datetime,
+    stale_days: int = STALE_RIDE_DAYS,
+) -> frozenset[tuple[int, int]]:
+    """(park_id, ride_id) pairs with an open observation in the last `stale_days` days.
+
+    The cutoff is inclusive. Closed observations do not count: queue-times keeps
+    listing a ride through a months-long refurbishment, reporting it closed.
+    A ride outside this set gets no forecast, stays inactive in RideCatalog and
+    is left out of the crowd score.
+    """
+    cutoff = as_utc(now) - timedelta(days=stale_days)
+    return frozenset(
+        (r.park_id, r.ride_id)
+        for r in history
+        if r.is_open and as_utc(r.recorded_at) >= cutoff
+    )
 
 
 def build_forecast_slots(now: datetime, days: int = 1) -> list[datetime]:
@@ -472,16 +508,24 @@ def upsert_forecasts(
     return len(rows)
 
 
-def upsert_ride_catalog(conn, ride_meta: dict[tuple[int, int], dict]) -> int:
+def upsert_ride_catalog(
+    conn,
+    ride_meta: dict[tuple[int, int], dict],
+    park_ids: set[int],
+) -> int:
     """Refresh compact ride metadata once per model run.
 
     Slot predictions intentionally retain their historical display fields for
     backwards compatibility. The serving projection tables refer to this
     small catalogue instead, avoiding 48 copies of a ride name every day.
+
+    Every ride in `park_ids` is marked inactive first and only the rides in
+    `ride_meta` are re-activated. `park_ids` is passed separately because a park
+    whose rides are all stale has no entry in `ride_meta`, yet its rides must
+    still be deactivated.
     """
-    if not ride_meta:
+    if not park_ids:
         return 0
-    park_ids = sorted({park_id for park_id, _ in ride_meta})
     rows = [
         (park_id, ride_id, meta["name"], meta["land_name"])
         for (park_id, ride_id), meta in ride_meta.items()
@@ -498,18 +542,20 @@ def upsert_ride_catalog(conn, ride_meta: dict[tuple[int, int], dict]) -> int:
     with conn.cursor() as cur:
         # A ride that disappears from a successful complete source response is
         # no longer selectable, but its historical projection remains intact.
-        cur.execute('UPDATE "RideCatalog" SET "isActive" = false WHERE "parkId" = ANY(%s)', (park_ids,))
-        cur.executemany(sql, rows)
+        cur.execute('UPDATE "RideCatalog" SET "isActive" = false WHERE "parkId" = ANY(%s)', (sorted(park_ids),))
+        if rows:
+            cur.executemany(sql, rows)
     return len(rows)
 
 
-def create_model_run(conn, now: datetime, trained_models: dict) -> str:
+def create_model_run(conn, now: datetime, trained_models: dict, stale_ride_count: int) -> str:
     """Record only aggregate validation metadata for a reproducible scoring run."""
     cv_maes = [float(model.cv_mae_minutes) for model in trained_models.values() if model.model is not None]
     metrics = {
         "rideModelCount": len(trained_models),
         "xgboostModelCount": len(cv_maes),
         "meanCvMae": round(float(np.mean(cv_maes)), 3) if cv_maes else None,
+        "staleRideCount": stale_ride_count,
     }
     model_run_id = str(uuid.uuid4())
     sql = """
@@ -676,6 +722,21 @@ def generate_forecasts(conn, now: datetime, days: int) -> int:
     ]
     logger.info("Loaded %d eligible training records", len(history))
 
+    # Stale rides are dropped before anything is derived from history. Kept in,
+    # a closed headliner would still occupy a headliner slot and its old waits
+    # would raise the crowd-calibration anchors, while tonight's crowd index
+    # leaves it out: the score would read low for the whole refurbishment.
+    history_park_ids = {r.park_id for r in history}
+    active_keys = active_ride_keys(history, now)
+    stale_keys = {(r.park_id, r.ride_id) for r in history} - active_keys
+    if stale_keys:
+        logger.info(
+            "Skipping %d stale rides with no open observation in the last %d days: %s",
+            len(stale_keys), STALE_RIDE_DAYS, sorted(stale_keys),
+        )
+    loaded_count = len(history)
+    history = [r for r in history if (r.park_id, r.ride_id) in active_keys]
+
     training_contexts = fetch_date_contexts(conn, [(r.park_id, r.recorded_at) for r in history])
     history = [
         r.model_copy(update={"context": training_contexts.get((r.park_id, park_date_key(r.recorded_at)), DateContext())})
@@ -701,11 +762,15 @@ def generate_forecasts(conn, now: datetime, days: int) -> int:
 
     trained_models = train_ride_models(history)
     if not trained_models:
+        # Every ride going quiet for a week means collection is broken, not
+        # that the parks closed: fail so the run is logged as a failure.
         raise RuntimeError(
-            f"No ride models trained from {len(history)} history records; refusing to report success"
+            f"No ride models trained: there is no open observation in the last "
+            f"{STALE_RIDE_DAYS} days across {loaded_count} history records; "
+            "collection may be down. Refusing to report success"
         )
     logger.info("Trained %d ride models", len(trained_models))
-    model_run_id = create_model_run(conn, now, trained_models)
+    model_run_id = create_model_run(conn, now, trained_models, len(stale_keys))
 
     ride_meta: dict[tuple[int, int], dict] = {}
     for r in history:
@@ -756,7 +821,7 @@ def generate_forecasts(conn, now: datetime, days: int) -> int:
         forecasts_per_slot.append((slot, slot_forecasts, crowd_scores))
 
     rows_upserted = upsert_forecasts(conn, forecasts_per_slot, ride_meta)
-    catalog_rows = upsert_ride_catalog(conn, ride_meta)
+    catalog_rows = upsert_ride_catalog(conn, ride_meta, history_park_ids)
     park_rows, ride_rows = build_serving_projection_rows(forecasts_per_slot, model_run_id)
     projection_rows = upsert_serving_projections(conn, park_rows, ride_rows)
     issued_evaluations = issue_evaluations(conn, model_run_id, ride_rows, now)
