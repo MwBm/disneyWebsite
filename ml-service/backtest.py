@@ -1,28 +1,34 @@
 """Rolling-origin backtest: replay the nightly job at past issue times and score it.
 
-For each origin (a past train run, by default at its scheduled 06:17 UTC; real
-runs started hours late, see nightly_origins) the engine keeps only history
-recorded before it, applies the production rules as of that moment (stale
-rides, headliners, cross-ride features, lag lookups), trains without CV, and
-predicts the slots `h` park days ahead for each requested horizon. The
-seasonal-naive baseline predicts the same slots from HourlyWait days before
-the issue date. Both are scored against HourlyWait.
+For each origin the engine applies the production rules as of that moment
+(stale rides, the issue date's cutoff), trains on training rows whose target
+day is before the issue date, without CV, and predicts the slots `h` park days
+ahead for each requested horizon. The seasonal-naive baseline predicts the same
+slots. Both are scored against HourlyWait.
+
+Features come from features.py, exactly as the nightly job builds them. The
+expanded training rows are built once over all history and cut per origin:
+a row's features read only days before its own issue date, never anything
+about the origin, so cutting is the same as rebuilding (the poisoning tests
+in tests/test_leakage.py hold every path to that).
 
 Three metrics, per horizon (see score):
-- daily_all_slots: production's ForecastEvaluation definition. Validates this
-  harness against the recorded production numbers.
+- daily_all_slots: production's original ForecastEvaluation definition.
+  Validates this harness against the recorded production numbers.
 - hourly_open: per open park hour, model and baseline paired. Primary metric.
 - daily_open: per park day over its open hours, weighted by open samples.
 
 Read-only against the database:
 
     python backtest.py --first-issue 2026-10-24 --last-issue 2026-12-04 --every 3 \\
-        --output /tmp/backtest.json
+        --origin-local-time 06:00 --output /tmp/backtest.json
 
-Origins are the scheduled 06:17 UTC runs by default (--origins nightly), the
-right choice for comparing models. --origins production replays the times the
-recorded ModelRuns really started (trainingCutoff), which validates the harness
-against what production actually predicted, run by run (prediction_fidelity).
+Origins are the scheduled 06:17 UTC runs by default (--origins nightly);
+--origin-local-time HH:MM moves them to that Pacific time on each issue date
+(06:00 is the pre-open run, the right choice for comparing models).
+--origins production replays the times the recorded ModelRuns really started
+(trainingCutoff), which validates the harness against what production
+actually predicted, run by run (prediction_fidelity).
 """
 
 import argparse
@@ -32,31 +38,26 @@ import math
 import sys
 from collections import defaultdict
 from datetime import date, datetime, time, timedelta, timezone
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 
 import numpy as np
 
-from baseline import BASELINE_LOOKBACK_DAYS, HourlyWaits, baseline_slot_predictions, fetch_hourly_waits, issue_date_of
-from common import PARK_TZ, as_utc, connect, database_url_from_env, park_date_key, park_hour
-from date_context import context_as_of, with_weather
-from model import predict_for_ride, resolve_headliner_ids, train_ride_models
+from baseline import HourlyWaits, baseline_slot_predictions, issue_date_of
+from common import PARK_TZ, as_utc, connect, database_url_from_env
+from features import ContextFor, TrainingSet, WaitGrid, build_training_set
+from model import train_ride_models
 from pipeline import (
     EVALUATION_HORIZONS,
     FEATURE_VERSION,
     MODEL_VERSION,
     active_ride_keys,
-    attach_cross_ride_features,
-    attach_training_contexts,
+    as_of_context_for,
     build_forecast_slots,
-    compute_cross_ride_profile,
-    compute_lag_features,
-    fetch_date_contexts,
-    lag_features_for_slots,
-    load_eligible_history,
-    serving_lag_lookup_from_history,
+    fetch_day_contexts,
+    forecast_slots,
+    load_hourly_history,
 )
-from schemas import DateContext, LagFeatures, RideHistory
-from weather import Weather, fetch_weather_observations
+from weather import fetch_weather_observations
 
 logger = logging.getLogger(__name__)
 
@@ -74,102 +75,77 @@ class ForecastPoint(NamedTuple):
     baseline: float | None
 
 
-def nightly_origins(first_issue: date, last_issue: date, every_days: int) -> list[datetime]:
-    """The 06:17 UTC train runs for Pacific issue dates first_issue..last_issue, every `every_days`.
+def nightly_origins(first_issue: date, last_issue: date, every_days: int, local_time: Optional[time] = None) -> list[datetime]:
+    """One origin per Pacific issue date first_issue..last_issue, every `every_days`.
 
-    06:17 UTC is the previous evening in Pacific time, so issue date D is the
-    run on UTC date D + 1. This is the scheduled time; GitHub has started real
-    runs hours later (ModelRun.trainingCutoff), so the same-day horizon here
-    covers fewer slots than production's same_day bucket did.
+    Without `local_time`: the scheduled 06:17 UTC train runs. 06:17 UTC is the
+    previous evening in Pacific time, so issue date D is the run on UTC date
+    D + 1, and its same-day horizon is the tail of a day. With `local_time`:
+    that Pacific wall-clock time on each issue date (DST-aware), e.g. 06:00,
+    the pre-open run every feature's issue-date cutoff is designed for.
     """
     if every_days < 1:
         raise ValueError(f"every_days must be at least 1, got {every_days}")
     origins = []
     day = first_issue
     while day <= last_issue:
-        origins.append(datetime.combine(day + timedelta(days=1), NIGHTLY_RUN_UTC, tzinfo=timezone.utc))
+        if local_time is None:
+            origins.append(datetime.combine(day + timedelta(days=1), NIGHTLY_RUN_UTC, tzinfo=timezone.utc))
+        else:
+            origins.append(datetime.combine(day, local_time, tzinfo=PARK_TZ).astimezone(timezone.utc))
         day += timedelta(days=every_days)
     return origins
 
 
-class TargetContexts(NamedTuple):
-    """What the backtest knows about target days, before applying an issue date (context_as_of)."""
-    stored: dict[tuple[int, str], DateContext]  # latest DateContext rows, by (park, park date)
-    observed: dict[date, Weather]               # WeatherObservation, by park date
-
-
-NO_TARGET_CONTEXTS = TargetContexts({}, {})
-
-
 def backtest(
-    history: list[RideHistory],
-    targets: TargetContexts,
+    grid: WaitGrid,
+    training: TrainingSet,
     waits: HourlyWaits,
     origins: list[datetime],
     horizons,
-    *,
-    use_weather: bool = True,
+    context_for: ContextFor,
 ) -> list[ForecastPoint]:
     """Model and baseline predictions at every origin, for the requested horizons.
 
-    `history` must already carry contexts and compute_lag_features: a record's
-    lags read only earlier days, so enriching once and cutting per origin is
-    the same as enriching each cut (tests/test_backtest_inputs.py checks it).
-    Everything else that pools across records is recomputed per origin.
-
-    Each slot's context is what its origin's issue date could have known
-    (context_as_of). use_weather=False makes every weather value unknown, in
-    training and at the slots, to measure what the weather features add.
+    `grid` and `training` cover all history (build_training_set over the whole
+    grid); `waits` is the same history as HourlyWaits. Each origin trains on
+    the rows with a target day before its issue date, and predicts with
+    `context_for`, the as-of context of the issue date.
     """
     horizons = sorted(set(horizons))
     if not origins or not horizons:
         return []
-    if not use_weather:
-        history = [r.model_copy(update={"context": with_weather(r.context, None)}) for r in history]
     points: list[ForecastPoint] = []
     for origin in origins:
-        points.extend(_backtest_origin(history, targets, waits, as_utc(origin), horizons, use_weather))
+        points.extend(_backtest_origin(grid, training, waits, as_utc(origin), horizons, context_for))
     return points
 
 
-def _slot_context(targets: TargetContexts, park_id: int, slot: datetime, issue_date: date, use_weather: bool):
-    day = as_utc(slot).astimezone(PARK_TZ).date()
-    context = context_as_of(targets.stored.get((park_id, day.isoformat())), targets.observed.get(day), day, issue_date)
-    return context if use_weather else with_weather(context, None)
-
-
-def _backtest_origin(history, targets, waits, origin, horizons, use_weather) -> list[ForecastPoint]:
+def _backtest_origin(grid, training, waits, origin, horizons, context_for) -> list[ForecastPoint]:
     issue_date = issue_date_of(origin)
-    cut = [r for r in history if as_utc(r.recorded_at) < origin]
-    active = active_ride_keys(cut, origin)
-    cut = [r for r in cut if (r.park_id, r.ride_id) in active]
-    if not cut:
+    active = active_ride_keys(waits, origin)
+    models = train_ride_models(grid, training, grid.offset(issue_date), active, cross_validate=False)
+    if not models:
         logger.warning("No active ride history before %s; skipping origin", origin.isoformat())
         return []
-
-    headliner_ids = resolve_headliner_ids(cut)
-    cut = attach_cross_ride_features(cut, headliner_ids)
-    profile = compute_cross_ride_profile(cut)
-    models = train_ride_models(cut, cross_validate=False)
 
     def horizon_of(slot: datetime) -> int:
         return (as_utc(slot).astimezone(PARK_TZ).date() - issue_date).days
 
     slots = [s for s in build_forecast_slots(origin, days=horizons[-1] + 1) if horizon_of(s) in horizons]
     ride_keys = sorted(models)
-    lags = lag_features_for_slots(serving_lag_lookup_from_history(cut, origin), ride_keys, slots, profile)
+    forecasts = forecast_slots(grid, models, slots, issue_date, context_for)
     baseline = baseline_slot_predictions(waits, ride_keys, slots, issue_date)
 
-    points = []
-    for park_id, ride_id in ride_keys:
-        lag_list = [lags.get((park_id, ride_id, park_date_key(s), park_hour(s)), LagFeatures()) for s in slots]
-        context_list = [_slot_context(targets, park_id, s, issue_date, use_weather) for s in slots]
-        forecasts = predict_for_ride(models[(park_id, ride_id)], ride_id, slots, context_list, lag_list, park_id)
-        for slot, forecast in zip(slots, forecasts):
-            points.append(ForecastPoint(
-                origin, horizon_of(slot), park_id, ride_id, slot,
-                forecast.predicted_wait, baseline.get((park_id, ride_id, slot)),
-            ))
+    points = [
+        ForecastPoint(
+            origin, horizon_of(slot), park_id, ride_id, slot,
+            forecasts[(park_id, ride_id, slot)].predicted_wait, baseline.get((park_id, ride_id, slot)),
+        )
+        for park_id, ride_id in ride_keys
+        for slot in slots
+        if (park_id, ride_id, slot) in forecasts
+    ]
     logger.info("Origin %s: %d rides, %d points", origin.isoformat(), len(ride_keys), len(points))
     return points
 
@@ -381,16 +357,6 @@ def begin_read_only_snapshot(conn) -> None:
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
 
 
-def fetch_target_contexts(conn, park_ids: set[int], target_days: set[date]) -> TargetContexts:
-    if not park_ids or not target_days:
-        return NO_TARGET_CONTEXTS
-    stored = fetch_date_contexts(
-        conn,
-        [(park_id, datetime.combine(d, time(12), tzinfo=PARK_TZ)) for d in sorted(target_days) for park_id in sorted(park_ids)],
-    )
-    return TargetContexts(stored, fetch_weather_observations(conn, min(target_days), max(target_days)))
-
-
 def run(
     conn,
     origins: list[datetime],
@@ -399,6 +365,7 @@ def run(
     *,
     production_version: str = MODEL_VERSION,
     use_weather: bool = True,
+    origin_label: Optional[str] = None,
 ) -> dict:
     """Backtest these origins and compare them with the recorded runs of `production_version`.
 
@@ -406,15 +373,20 @@ def run(
     """
     if origin_source not in ORIGIN_SOURCES:
         raise ValueError(f"origin_source must be one of {ORIGIN_SOURCES}, got {origin_source!r}")
-    history = compute_lag_features(attach_training_contexts(conn, load_eligible_history(conn)))
-
+    waits, _ = load_hourly_history(conn)
     issue_dates = sorted({issue_date_of(o) for o in origins})
     target_days = {d + timedelta(days=h) for d in issue_dates for h in horizons}
-    targets = fetch_target_contexts(conn, {r.park_id for r in history}, target_days)
-    waits = fetch_hourly_waits(
-        conn, min(issue_dates) - timedelta(days=BASELINE_LOOKBACK_DAYS), max(target_days) + timedelta(days=1)
-    )
-    points = backtest(history, targets, waits, origins, horizons, use_weather=use_weather)
+    days = [d for _, _, d, _ in waits]
+    first_day = min(days + [min(issue_dates)])
+    grid = WaitGrid.from_waits(waits, first_day=first_day, last_day=max(days + sorted(target_days)))
+    park_ids = {park_id for park_id, _ in grid.ride_keys}
+    stored = fetch_day_contexts(conn, park_ids, [grid.day(i) for i in range(grid.n_days)])
+    observed = fetch_weather_observations(conn, grid.first_day, grid.day(grid.n_days - 1))
+    context_for = as_of_context_for(stored, observed, use_weather)
+    training = build_training_set(grid, context_for)
+    logger.info("Built %d training rows over %d days", len(training.y), grid.n_days)
+
+    points = backtest(grid, training, waits, origins, horizons, context_for)
     production_rows = fetch_production_evaluations(conn, issue_dates, production_version)
     return {
         "model_version": MODEL_VERSION,
@@ -422,6 +394,7 @@ def run(
         "production_version": production_version,
         "use_weather": use_weather,
         "origin_source": origin_source,
+        "origin_label": origin_label or ORIGIN_LABELS[origin_source],
         "origins": [as_utc(o).isoformat() for o in origins],
         "issue_dates": [d.isoformat() for d in issue_dates],
         "horizons": sorted(horizons),
@@ -449,7 +422,7 @@ def format_report(report: dict) -> str:
         f"Backtest of {report['model_version']} ({report['feature_version']}"
         f"{'' if report['use_weather'] else ', weather features off'}) over issue dates "
         f"{report['issue_dates'][0]} … {report['issue_dates'][-1]} "
-        f"({len(report['origins'])} origins: {ORIGIN_LABELS[report['origin_source']]})",
+        f"({len(report['origins'])} origins: {report.get('origin_label') or ORIGIN_LABELS[report['origin_source']]})",
         f"MAE (bias) n, minutes; production = recorded runs of {report['production_version']}; "
         "replay vs prod = backtest ride-day prediction minus production's, same run",
         "",
@@ -468,6 +441,22 @@ def format_report(report: dict) -> str:
     return "\n".join(lines)
 
 
+def _local_time(value: str) -> time:
+    try:
+        parsed = time.fromisoformat(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected HH:MM, got {value!r}") from None
+    if parsed.tzinfo is not None:
+        raise argparse.ArgumentTypeError("give a Pacific wall-clock time without an offset")
+    return parsed
+
+
+def origin_label(args) -> str:
+    if args.origins == "nightly" and args.origin_local_time is not None:
+        return f"{args.origin_local_time.strftime('%H:%M')} Pacific on each issue date"
+    return ORIGIN_LABELS[args.origins]
+
+
 def _parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--first-issue", type=date.fromisoformat, required=True, help="first Pacific issue date")
@@ -476,6 +465,9 @@ def _parse_args(argv):
                         help="nightly: scheduled 06:17 UTC runs (default, for comparing models); "
                              "production: the recorded runs' real start times (for validating the harness)")
     parser.add_argument("--every", type=int, help="days between nightly origins (default 1)")
+    parser.add_argument("--origin-local-time", type=_local_time,
+                        help="HH:MM Pacific on each issue date instead of 06:17 UTC (nightly origins only); "
+                             "06:00 is the pre-open run")
     parser.add_argument("--horizons", default=",".join(map(str, DEFAULT_HORIZONS)),
                         help="comma-separated park-day horizons (default: the evaluation horizons)")
     parser.add_argument("--model-version", default=MODEL_VERSION,
@@ -487,6 +479,8 @@ def _parse_args(argv):
     args = parser.parse_args(argv)
     if args.origins == "production" and args.every is not None:
         parser.error("--every applies to --origins nightly only; production origins are the recorded runs")
+    if args.origins == "production" and args.origin_local_time is not None:
+        parser.error("--origin-local-time applies to --origins nightly only; production origins are the recorded runs")
     if args.every is None:
         args.every = 1
     return args
@@ -495,7 +489,7 @@ def _parse_args(argv):
 def resolve_origins(conn, args) -> list[datetime]:
     if args.origins == "production":
         return fetch_production_origins(conn, args.first_issue, args.last_issue, args.model_version)
-    return nightly_origins(args.first_issue, args.last_issue, args.every)
+    return nightly_origins(args.first_issue, args.last_issue, args.every, args.origin_local_time)
 
 
 def main(argv=None) -> int:
@@ -515,6 +509,7 @@ def main(argv=None) -> int:
         report = run(
             conn, origins, horizons, args.origins,
             production_version=args.model_version, use_weather=not args.no_weather,
+            origin_label=origin_label(args),
         )
     print(format_report(report))
     if args.output:

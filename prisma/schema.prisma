@@ -199,6 +199,10 @@ model ForecastEvaluation {
   predictedAvgWait Int
   actualAvgWait    Int?
   mae              Float?
+  /// 24 park-hour predictions (NULL where none); scored on open hours by the nightly backfill
+  predictedHourly  Float[]
+  maeHourlyOpen    Float?
+  maeDailyOpen     Float?
   createdAt        DateTime @default(now())
 
   @@unique([modelRunId, parkId, rideId, targetDate])

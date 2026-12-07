@@ -11,7 +11,6 @@ from date_context import (
     coverage_shortfalls,
     has_tier,
     has_weather,
-    training_context,
     with_weather,
 )
 from schemas import DateContext
@@ -44,11 +43,6 @@ def test_without_a_stored_row_tier_and_event_are_unknown():
 def test_with_weather_does_not_mutate_the_stored_context():
     with_weather(STORED, OBSERVED)
     assert STORED.temp_high == 99.0
-
-
-def test_training_uses_the_observed_day():
-    assert _weather(training_context(STORED, OBSERVED)) == (65.0, 47.0, 1.5)
-    assert training_context(None, None) == DateContext()
 
 
 @pytest.mark.parametrize("horizon", [0, 1, FORECAST_HORIZON_DAYS])

@@ -1,25 +1,34 @@
+"""Per-ride wait models and the crowd score.
+
+Features come from features.py, the one builder shared by training, serving
+and the backtest. Each ride gets an XGBRegressor fitted on its expanded
+training rows (every open hour at every TRAINING_HORIZONS entry); a ride with
+fewer than MIN_SAMPLES open hours falls back to its hourly means. Everything
+per-hour (sample counts, hourly means, headliners, crowd calibration) comes
+from the unexpanded hourly waits, so the horizon expansion never multiplies
+them.
+"""
+
 import json
 import logging
 import os
 from collections import defaultdict
-from typing import Dict, List, Optional, Tuple, NamedTuple
+from datetime import date
+from typing import Dict, Iterable, List, NamedTuple, Optional, Tuple
 
 import numpy as np
 import xgboost as xgb
-from datetime import datetime
-from sklearn.model_selection import TimeSeriesSplit
 
-import calendar_dates
-from common import PARK_TZ, as_utc
-from schemas import DateContext, LagFeatures, RideForecast, RideHistory
-from weather import RAINY_PRECIP_MM
+from features import FEATURE_NAMES, HourlyWaits, TrainingSet, WaitGrid, issue_date_folds
+from schemas import DateContext, RideForecast
 
 logger = logging.getLogger(__name__)
 
-MIN_SAMPLES = 200  # rides with fewer training records fall back to hourly means
+MIN_SAMPLES = 200  # rides with fewer open training hours fall back to hourly means
 FALLBACK_CONFIDENCE = 0.3  # used whenever no walk-forward CV estimate exists
-WALK_FORWARD_SPLITS = 4  # expanding-window CV folds; see _train_ride_model
+WALK_FORWARD_SPLITS = 4  # issue-date CV folds; see features.issue_date_folds
 HEADLINER_TOP_FRACTION = 0.25  # top quartile by mean wait when config lists none
+MAX_PREDICTED_WAIT = 300
 
 _CONFIG_PATH = os.path.join(os.path.dirname(__file__), "../src/lib/ride-config.json")
 
@@ -39,28 +48,11 @@ CROWD_MIN_CALIBRATION_SLOTS: int = _config["crowdMinCalibrationSlots"]
 CROWD_DAILY_SCORE_PERCENTILE: float = _config["crowdDailyScorePercentile"]
 HEADLINER_RIDE_IDS: frozenset = frozenset(_config.get("headlinerRideIds", []))
 
-# Canonical feature order — tests reference these names, not positional indices.
-FEATURE_NAMES: List[str] = [
-    # Time signals
-    "hour", "weekday", "month", "is_weekend",
-    # Date context
-    "tier", "has_special_event", "is_holiday", "is_school_break",
-    # Weather
-    "temp_high", "temp_range", "is_rainy", "precip_mm", "is_extreme_heat",
-    # Interaction terms
-    "hour_x_weekday", "hour_x_weekend", "month_x_weekday", "month_x_school_break",
-    # Lag features
-    "lag_7d_wait", "lag_14d_wait", "rolling_7d_mean", "rolling_7d_std",
-    # Cross-ride features
-    "pct_rides_open", "is_headliner_open",
-]
-
-
 class TrainedModel(NamedTuple):
     model: Optional[xgb.XGBRegressor]  # None → use hour_means fallback
     confidence: float                   # 0–1 derived from CV MAE; 0.3 for fallback rides
-    cv_mae_minutes: float               # walk-forward CV MAE in minutes; 0.0 for fallback
-    hour_means: Dict[int, int]          # Pacific hour → mean wait (fallback lookup)
+    cv_mae_minutes: float               # issue-date CV MAE in minutes; 0.0 for fallback
+    hour_means: Dict[int, int]          # Pacific hour → mean open wait (fallback lookup)
     global_mean: int                    # fallback when hour has no history
 
 
@@ -71,73 +63,6 @@ class CrowdCalibration(NamedTuple):
 
 
 DEFAULT_CROWD_CALIBRATION = CrowdCalibration(DEFAULT_CROWD_CALIBRATION_ANCHORS)
-
-
-def _park_time(dt: datetime) -> datetime:
-    return as_utc(dt).astimezone(PARK_TZ)
-
-
-NAN = float("nan")
-EXTREME_HEAT_F = 95.0
-
-
-def _known(value) -> float:
-    """A context value as a feature: NaN when unknown, never a stand-in default."""
-    return NAN if value is None else float(value)
-
-
-def _extract_features(
-    dt: datetime,
-    context: Optional[DateContext] = None,
-    lag: Optional[LagFeatures] = None,
-) -> np.ndarray:
-    """Build the canonical 23-feature vector for one (ride, slot) pair."""
-    park_dt = _park_time(dt)
-    hour = float(park_dt.hour)
-    weekday = float(park_dt.weekday())
-    month = float(park_dt.month)
-    is_weekend = 1.0 if park_dt.weekday() >= 5 else 0.0
-
-    context = context or DateContext()
-    park_date = park_dt.date()
-    tier = _known(context.tier)
-    has_special_event = _known(context.has_special_event)
-    is_holiday = 1.0 if calendar_dates.is_holiday(park_date) else 0.0
-    is_school_break = 1.0 if calendar_dates.is_school_break(park_date) else 0.0
-
-    temp_high = _known(context.temp_high)
-    temp_range = temp_high - _known(context.temp_low)  # NaN when either is unknown
-    precip_mm = _known(context.precip_mm)
-    is_rainy = NAN if context.precip_mm is None else float(context.precip_mm >= RAINY_PRECIP_MM)
-    is_extreme_heat = NAN if context.temp_high is None else float(context.temp_high > EXTREME_HEAT_F)
-
-    lag = lag or LagFeatures()
-    values = {
-        "hour": hour,
-        "weekday": weekday,
-        "month": month,
-        "is_weekend": is_weekend,
-        "tier": tier,
-        "has_special_event": has_special_event,
-        "is_holiday": is_holiday,
-        "is_school_break": is_school_break,
-        "temp_high": temp_high,
-        "temp_range": temp_range,
-        "is_rainy": is_rainy,
-        "precip_mm": precip_mm,
-        "is_extreme_heat": is_extreme_heat,
-        "hour_x_weekday": hour * weekday,
-        "hour_x_weekend": hour * is_weekend,
-        "month_x_weekday": month * weekday,
-        "month_x_school_break": month * is_school_break,
-        "lag_7d_wait": lag.lag_7d_wait,
-        "lag_14d_wait": lag.lag_14d_wait,
-        "rolling_7d_mean": lag.rolling_7d_mean,
-        "rolling_7d_std": lag.rolling_7d_std,
-        "pct_rides_open": lag.pct_rides_open,
-        "is_headliner_open": lag.is_headliner_open,
-    }
-    return np.array([values[name] for name in FEATURE_NAMES], dtype=float)
 
 
 _XGB_PARAMS = dict(
@@ -151,127 +76,120 @@ _XGB_PARAMS = dict(
 )
 
 
-def _build_matrix(recs: List[RideHistory]) -> Tuple[np.ndarray, np.ndarray]:
-    X = np.array(
-        [_extract_features(r.recorded_at, r.context, r.lag_features) for r in recs],
-        dtype=float,
-    )
-    y = np.array([r.wait_time for r in recs], dtype=float)
-    return X, y
+def _fit(X: np.ndarray, y: np.ndarray) -> xgb.XGBRegressor:
+    model = xgb.XGBRegressor(**_XGB_PARAMS)
+    model.fit(X, y)
+    return model
 
 
-def walk_forward_folds(n_samples: int, n_splits: int = WALK_FORWARD_SPLITS):
-    """Yield (train_idx, val_idx) for an expanding-window walk-forward split.
-
-    Fold k trains on everything before validation block k and validates on that
-    block, so every validation set lies strictly in the future of its training
-    set — and there are several of them. A single chronological 80/20 holdout
-    gives that property exactly once, at one point in time, which makes its MAE
-    hostage to whatever happened to be in the last 20% of the data.
-
-    Returns [] when there are too few samples to form even one fold; callers
-    must treat that as "no CV estimate available", not "zero error".
-    """
-    n_splits = min(n_splits, n_samples - 1)
-    if n_splits < 1:
-        return []
-    return list(TimeSeriesSplit(n_splits=n_splits).split(np.arange(n_samples)))
+def _hour_stats(hours: np.ndarray) -> tuple[int, Dict[int, int], int]:
+    """(open-hour count, Pacific hour -> mean, overall mean) of one ride's (days × 24) waits."""
+    known = ~np.isnan(hours)
+    count = int(known.sum())
+    if count == 0:
+        return 0, {}, 0
+    hour_means = {
+        h: int(np.mean(hours[known[:, h], h]))
+        for h in range(hours.shape[1])
+        if known[:, h].any()
+    }
+    return count, hour_means, int(np.mean(hours[known]))
 
 
 def _train_ride_model(
-    records: List[RideHistory],
+    training: TrainingSet,
+    rows: slice,
     global_mean: float,
     cross_validate: bool = True,
 ) -> Tuple[xgb.XGBRegressor, float, float]:
-    """Expanding-window walk-forward CV for honest MAE, then final fit on all data.
+    """Issue-date walk-forward CV for an honest MAE, then a final fit on every row.
 
-    Returns (model, confidence, cv_mae_minutes). cv_mae is the mean across folds.
-    With cross_validate=False the folds are skipped (the backtest scores the
-    model itself) and the result reports no CV evidence, exactly as when no
-    fold is possible.
+    Returns (model, confidence, cv_mae_minutes); cv_mae is the mean across
+    folds. With cross_validate=False, or when no fold is possible, the result
+    reports no CV evidence: FALLBACK_CONFIDENCE and 0.0.
     """
-    sorted_recs = sorted(records, key=lambda r: r.recorded_at)
-    X_all, y_all = _build_matrix(sorted_recs)
-
-    folds = walk_forward_folds(len(sorted_recs)) if cross_validate else []
-    fold_maes: List[float] = []
-    for train_idx, val_idx in folds:
-        cv_model = xgb.XGBRegressor(**_XGB_PARAMS)
-        cv_model.fit(X_all[train_idx], y_all[train_idx])
-        fold_maes.append(
-            float(np.mean(np.abs(cv_model.predict(X_all[val_idx]) - y_all[val_idx])))
-        )
-    final_model = xgb.XGBRegressor(**_XGB_PARAMS)
-    final_model.fit(X_all, y_all)
-
+    X, y = training.X[rows], training.y[rows]
+    folds = issue_date_folds(training.rows.target_day[rows], training.rows.issue_day[rows], WALK_FORWARD_SPLITS) if cross_validate else []
+    fold_maes = [
+        float(np.mean(np.abs(_fit(X[train], y[train]).predict(X[val]) - y[val])))
+        for train, val in folds
+    ]
+    final_model = _fit(X, y)
     if not fold_maes:
-        # No fold was possible, so there is no validation evidence at all.
-        # Deriving confidence from cv_mae=0.0 would report 1.0 — maximum
-        # confidence from zero validation — straight into the UI.
+        # No validation evidence at all. Deriving confidence from cv_mae=0.0
+        # would report 1.0, maximum confidence from nothing, into the UI.
         return final_model, FALLBACK_CONFIDENCE, 0.0
-
     cv_mae = float(np.mean(fold_maes))
-    denom = max(global_mean, 1.0)
-    confidence = float(np.clip(1.0 - cv_mae / denom, 0.0, 1.0))
+    confidence = float(np.clip(1.0 - cv_mae / max(global_mean, 1.0), 0.0, 1.0))
     return final_model, confidence, cv_mae
 
 
+def train_ride_models(
+    grid: WaitGrid,
+    training: TrainingSet,
+    before_day: int,
+    ride_keys: Optional[Iterable[Tuple[int, int]]] = None,
+    cross_validate: bool = True,
+) -> Dict[Tuple[int, int], TrainedModel]:
+    """One model per (park, ride) from training rows with a target day before `before_day`.
+
+    `ride_keys` defaults to every ride in the grid; a ride with no open hour
+    before `before_day` gets no model. MIN_SAMPLES counts open hours, not
+    expanded rows.
+    """
+    keys = sorted(ride_keys) if ride_keys is not None else list(grid.ride_keys)
+    result: Dict[Tuple[int, int], TrainedModel] = {}
+    for key in keys:
+        i = grid.ride_index.get(key)
+        if i is None:
+            continue
+        count, hour_means, global_mean = _hour_stats(grid.values[i, :max(0, before_day), :])
+        if count == 0:
+            continue
+        park_id, ride_id = key
+        if count < MIN_SAMPLES:
+            logger.info("Park %d ride %d: fallback (only %d open hours, need %d)", park_id, ride_id, count, MIN_SAMPLES)
+            result[key] = TrainedModel(None, FALLBACK_CONFIDENCE, 0.0, hour_means, global_mean)
+            continue
+        model, confidence, cv_mae = _train_ride_model(training, training.ride_slice(i, before_day), float(global_mean), cross_validate)
+        logger.info("Park %d ride %d: trained, CV MAE=%.1f min, confidence=%.2f", park_id, ride_id, cv_mae, confidence)
+        result[key] = TrainedModel(model, confidence, cv_mae, hour_means, global_mean)
+    return result
+
+
+def predict_waits(tm: TrainedModel, X: np.ndarray, hours: np.ndarray) -> np.ndarray:
+    """Predicted wait (int minutes, 0–MAX_PREDICTED_WAIT) per row of X."""
+    if len(X) != len(hours):
+        raise ValueError(f"X has {len(X)} rows but hours has {len(hours)}")
+    if len(X) == 0:
+        return np.empty(0, dtype=int)
+    if tm.model is None:
+        return np.array([max(0, tm.hour_means.get(int(h), tm.global_mean)) for h in hours], dtype=int)
+    if X.shape[1] != len(FEATURE_NAMES):
+        raise ValueError(f"X has {X.shape[1]} columns, expected {len(FEATURE_NAMES)}")
+    # Round, never truncate: astype(int) alone would bias every forecast about half a minute low.
+    return np.rint(np.clip(tm.model.predict(X), 0, MAX_PREDICTED_WAIT)).astype(int)
+
+
 def resolve_headliner_ids(
-    history: List[RideHistory],
+    waits: HourlyWaits,
     configured: frozenset = HEADLINER_RIDE_IDS,
 ) -> frozenset:
-    """Headliner ride IDs, from config when set, otherwise the top quartile by mean wait.
+    """Headliner ride IDs, from config when set, otherwise the top quartile by mean open hourly wait.
 
-    `headlinerRideIds` in ride-config.json is empty; without the fallback
-    is_headliner_open would be a constant 0.0 for every training row.
+    `headlinerRideIds` in ride-config.json is empty; without the fallback the
+    crowd index would have no headliner half.
     """
     if configured:
         return configured
-
-    waits: Dict[int, List[float]] = {}
-    for r in history:
-        if r.is_open:
-            waits.setdefault(r.ride_id, []).append(float(r.wait_time))
-    if not waits:
+    by_ride: Dict[int, List[float]] = defaultdict(list)
+    for (_, ride_id, _, _), wait in waits.items():
+        by_ride[ride_id].append(wait.avg_wait)
+    if not by_ride:
         return frozenset()
-
-    ranked = sorted(waits.items(), key=lambda kv: -float(np.mean(kv[1])))
+    ranked = sorted(by_ride.items(), key=lambda kv: (-float(np.mean(kv[1])), kv[0]))
     take = max(1, int(len(ranked) * HEADLINER_TOP_FRACTION))
     return frozenset(ride_id for ride_id, _ in ranked[:take])
-
-
-def train_ride_models(
-    rides: List[RideHistory],
-    cross_validate: bool = True,
-) -> Dict[Tuple[int, int], TrainedModel]:
-    """Train one XGBRegressor per (park, ride). Low-sample rides use hourly means.
-
-    cross_validate=False skips walk-forward CV (4 extra fits per ride); the
-    final model is identical, but confidence falls back to FALLBACK_CONFIDENCE.
-    """
-    ride_groups: Dict[Tuple[int, int], List[RideHistory]] = {}
-    for r in rides:
-        if r.is_open:
-            ride_groups.setdefault((r.park_id, r.ride_id), []).append(r)
-
-    result: Dict[Tuple[int, int], TrainedModel] = {}
-    for (park_id, ride_id), records in ride_groups.items():
-        waits = [r.wait_time for r in records]
-        global_mean = int(np.mean(waits)) if waits else 0
-        by_hour: Dict[int, List[float]] = {}
-        for r in records:
-            by_hour.setdefault(_park_time(r.recorded_at).hour, []).append(r.wait_time)
-        hour_means = {h: int(np.mean(v)) for h, v in by_hour.items()}
-
-        if len(records) < MIN_SAMPLES:
-            logger.info("Park %d ride %d: fallback (only %d samples, need %d)", park_id, ride_id, len(records), MIN_SAMPLES)
-            result[(park_id, ride_id)] = TrainedModel(None, FALLBACK_CONFIDENCE, 0.0, hour_means, global_mean)
-        else:
-            model, confidence, cv_mae = _train_ride_model(records, float(global_mean), cross_validate)
-            logger.info("Park %d ride %d: trained, CV MAE=%.1f min, confidence=%.2f", park_id, ride_id, cv_mae, confidence)
-            result[(park_id, ride_id)] = TrainedModel(model, confidence, cv_mae, hour_means, global_mean)
-
-    return result
 
 
 def _crowd_index(
@@ -303,37 +221,26 @@ def _crowd_index(
 
 
 def build_crowd_calibration(
-    history: List[RideHistory],
+    waits: HourlyWaits,
     headliner_ids: frozenset,
 ) -> CrowdCalibration:
-    """Calibrate scores from observed daytime park demand in the training set.
+    """Calibrate scores from observed daytime park demand in the training hours.
 
-    The 50th, 75th and 90th percentiles of historic daytime wait indices map to
-    scores 50, 75 and 90. This makes the scale interpretable as relative park
-    demand instead of requiring every ride to average an arbitrary 120 minutes
-    before a day can score 100.
+    Each (park date, hour) of daytime open waits is one wait index; their
+    CROWD_CALIBRATION_PERCENTILES map to CROWD_CALIBRATION_SCORES. Pass one
+    park's waits: the score is relative to that park's own demand.
     """
-    by_slot: dict[datetime, list[tuple[int, float]]] = defaultdict(list)
-    for record in history:
-        local_hour = _park_time(record.recorded_at).hour
-        if (
-            record.is_open
-            and CROWD_DAYTIME_START_HOUR <= local_hour < CROWD_DAYTIME_END_HOUR
-        ):
-            by_slot[record.recorded_at].append((record.ride_id, float(record.wait_time)))
-
-    indices = [
-        _crowd_index(waits, headliner_ids)
-        for waits in by_slot.values()
-        if waits
-    ]
+    by_hour: dict[tuple[date, int], list[tuple[int, float]]] = defaultdict(list)
+    for (_, ride_id, day, hour), wait in waits.items():
+        if CROWD_DAYTIME_START_HOUR <= hour < CROWD_DAYTIME_END_HOUR:
+            by_hour[(day, hour)].append((ride_id, wait.avg_wait))
+    indices = [_crowd_index(values, headliner_ids) for values in by_hour.values() if values]
     if len(indices) < CROWD_MIN_CALIBRATION_SLOTS:
         logger.warning(
-            "Only %d daytime history slots available for crowd calibration; using fallback anchors",
+            "Only %d daytime history hours available for crowd calibration; using fallback anchors",
             len(indices),
         )
         return DEFAULT_CROWD_CALIBRATION
-
     anchors = tuple(float(value) for value in np.percentile(indices, CROWD_CALIBRATION_PERCENTILES))
     return CrowdCalibration(anchors)
 
@@ -370,49 +277,3 @@ def _compute_crowd_score(
         headliner_ids,
     )
     return _calibrated_crowd_score(index, calibration)
-
-
-def predict_for_ride(
-    tm: TrainedModel,
-    ride_id: int,
-    slots: List[datetime],
-    contexts: List[Optional[DateContext]],
-    lag_features_list: List[Optional[LagFeatures]],
-    park_id: int = 16,
-) -> List[RideForecast]:
-    """Batch-predict all slots for one ride with a single XGBoost call.
-
-    An empty `slots` returns []: XGBoost reads a (0,)-shaped array as one column
-    and rejects it ("1 vs. 23").
-    """
-    if not (len(slots) == len(contexts) == len(lag_features_list)):
-        # zip() would silently truncate to the shortest list and return fewer
-        # forecasts than slots, misaligning every caller that zips them back.
-        raise ValueError(
-            f"slots, contexts and lag_features_list must be the same length; "
-            f"got {len(slots)}, {len(contexts)}, {len(lag_features_list)}"
-        )
-    if not slots:
-        return []
-    if tm.model is None:
-        return [
-            RideForecast(
-                ride_id=ride_id, park_id=park_id,
-                predicted_wait=max(0, tm.hour_means.get(_park_time(slot).hour, tm.global_mean)),
-                confidence=tm.confidence,
-            )
-            for slot in slots
-        ]
-
-    X = np.array(
-        [
-            _extract_features(slot, ctx, lag)
-            for slot, ctx, lag in zip(slots, contexts, lag_features_list)
-        ],
-        dtype=float,
-    )
-    preds = np.clip(tm.model.predict(X), 0, 300).astype(int)
-    return [
-        RideForecast(ride_id=ride_id, park_id=park_id, predicted_wait=int(p), confidence=tm.confidence)
-        for p in preds
-    ]

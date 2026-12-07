@@ -5,12 +5,11 @@ NaN; no default stands in for it. Holiday and school-break flags are not stored
 here: model features derive them from the date itself (calendar_dates.py).
 
 Weather depends on who is asking:
-- training rows (days that happened) use observed weather (training_context);
+- training rows and the backtest use what the row's issue date could have
+  known (context_as_of): observed weather stands in for the forecast up to
+  FORECAST_HORIZON_DAYS ahead, and climatology beyond, as the sync does;
 - the nightly job's slots use the forecast or climatology the sync stored in
-  DateContext;
-- the backtest replays what an issue date could have known (context_as_of):
-  observed weather stands in for the forecast up to FORECAST_HORIZON_DAYS
-  ahead, and climatology beyond, as the sync does.
+  DateContext.
 """
 
 from datetime import date
@@ -33,11 +32,6 @@ def with_weather(stored: Optional[DateContext], weather: Optional[Weather]) -> D
         "temp_low": weather.temp_low if weather else None,
         "precip_mm": weather.precip_mm if weather else None,
     })
-
-
-def training_context(stored: Optional[DateContext], observed: Optional[Weather]) -> DateContext:
-    """A past day: its stored tier and event, and the weather that was observed."""
-    return with_weather(stored, observed)
 
 
 def context_as_of(

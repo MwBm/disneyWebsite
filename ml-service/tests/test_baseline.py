@@ -10,6 +10,7 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 
 from baseline import (
+    BASELINE_LOOKBACK_DAYS,
     BASELINE_WEEKS,
     HourlyWait,
     baseline_ride_day_rows,
@@ -87,6 +88,16 @@ def test_last_resort_is_the_rides_mean_before_the_issue_date():
     assert seasonal_naive(waits, 16, 1, TARGET, 20, ISSUE) == 20.0
 
 
+def test_the_ride_mean_fallback_reads_only_the_lookback_window():
+    # Production fetched only BASELINE_LOOKBACK_DAYS of history while the
+    # backtest passed everything; the rule itself now bounds the window, so
+    # both read the same days.
+    old = ISSUE - timedelta(days=BASELINE_LOOKBACK_DAYS + 1)
+    waits = {(16, 1, old, 9): _w(999), (16, 1, ISSUE - timedelta(days=BASELINE_LOOKBACK_DAYS), 9): _w(30)}
+    assert seasonal_naive(waits, 16, 1, TARGET, 20, ISSUE) == 30.0
+    assert seasonal_naive({(16, 1, old, 9): _w(999)}, 16, 1, TARGET, 20, ISSUE) is None
+
+
 def test_no_history_at_all_gives_no_prediction():
     waits = {(16, 2, ISSUE - timedelta(days=7), 14): _w(30)}  # another ride
     assert seasonal_naive(waits, 16, 1, TARGET, 14, ISSUE) is None
@@ -131,10 +142,10 @@ def test_daily_rows_average_each_days_slots_with_a_value():
 
     [row] = baseline_ride_day_rows(waits, [(16, 1)], slots, ISSUE)
 
-    _, park_id, ride_id, target_date, avg_wait = row
-    assert (park_id, ride_id, avg_wait) == (16, 1, 40)
+    assert (row.park_id, row.ride_id, row.avg_wait) == (16, 1, 40)
     # Same storage key as the model's rows: UTC midnight of the park date.
-    assert target_date == datetime(2026, 12, 10, tzinfo=timezone.utc)
+    assert row.target_date == datetime(2026, 12, 10, tzinfo=timezone.utc)
+    assert row.hourly[14] == 30 and row.hourly[15] == 50 and row.hourly[13] is None
 
 
 def test_daily_rows_skip_rides_with_no_baseline():
@@ -144,4 +155,4 @@ def test_daily_rows_skip_rides_with_no_baseline():
 def test_daily_rows_round_like_the_model_rows():
     waits = {(16, 1, TARGET - timedelta(days=7), 14): _w(30), (16, 1, TARGET - timedelta(days=7), 15): _w(31)}
     [row] = baseline_ride_day_rows(waits, [(16, 1)], [_slot(TARGET, 14), _slot(TARGET, 15)], ISSUE)
-    assert row[4] == round(30.5)  # Python's round, as build_serving_projection_rows uses
+    assert row.avg_wait == round(30.5)  # Python's round, as build_serving_projection_rows uses

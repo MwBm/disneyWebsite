@@ -114,9 +114,10 @@ GitHub Actions: freshness.yml (daily 13:47 UTC)
 
 GitHub Actions: train.yml (daily 06:17 UTC)
   └── ml-service/train.py
-        ├── Every unarchived WaitTimeRecord row + 3 years of HourlyWaitSummary, one snapshot
-        ├── DateContext + lag + cross-ride features (23 total)
-        ├── XGBoost per (park, ride), expanding-window walk-forward CV
+        ├── Every open hour from the HourlyWait view, one snapshot
+        ├── Issue-date features: calendar, DateContext, weather, lags read only
+        │   before the run's date, seasonal naive (23 total; ml-service/features.py)
+        ├── XGBoost per (park, ride), 10 horizons per open hour, issue-date walk-forward CV
         └── Upsert 30 days of DailyForecast slots, RideDayForecast + ParkDayForecast
             projections, RideCatalog, ModelRun and ForecastEvaluation
 

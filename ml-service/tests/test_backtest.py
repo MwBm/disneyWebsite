@@ -5,15 +5,16 @@ after it), and the metrics must compare the model and the seasonal-naive
 baseline on the same (ride, hour) cells.
 """
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 import pytest
 
 import backtest as bt
 from baseline import HourlyWait
 from common import PARK_TZ
-from pipeline import compute_lag_features
-from schemas import DateContext, RideHistory
+from features import WaitGrid, build_training_set
+from pipeline import as_of_context_for
+from schemas import DateContext
 from weather import Weather, climatology
 
 ORIGIN = datetime(2026, 11, 20, 6, 17, tzinfo=timezone.utc)  # 22:17 PST on Nov 19
@@ -114,32 +115,25 @@ def test_horizons_are_scored_separately_and_origins_pooled():
 # backtest engine
 # ---------------------------------------------------------------------------
 
-def _history(last_day: date, n_days: int, rides=(1, 2)):
-    records = []
+def _waits(last_day: date, n_days: int, rides=(1, 2)):
+    out = {}
     for d in range(n_days):
         day = last_day - timedelta(days=d)
         for hour in range(9, 23):
             for ride in rides:
-                wait = 10 + 3 * ride + hour + (day.weekday() * 2)
-                records.append(RideHistory(
-                    ride_id=ride, park_id=16, ride_name=f"R{ride}", land_name="L",
-                    wait_time=wait, is_open=True, recorded_at=_local(day, hour),
-                ))
-    return records
-
-
-def _waits(records):
-    out = {}
-    for r in records:
-        local = r.recorded_at.astimezone(PARK_TZ)
-        out[(r.park_id, r.ride_id, local.date(), local.hour)] = _w(r.wait_time, 1)
+                out[(16, ride, day, hour)] = _w(10 + 3 * ride + hour + day.weekday() * 2, 1)
     return out
 
 
-def test_backtest_emits_one_point_per_ride_slot_for_the_requested_horizons():
-    history = compute_lag_features(_history(ISSUE, 30))
+def _run(waits, origins, horizons, context_for=None, *, first_day=None):
+    context_for = context_for or as_of_context_for({}, {})
+    days = [k[2] for k in waits]
+    grid = WaitGrid.from_waits(waits, first_day=first_day or min(days), last_day=max(days) + timedelta(days=40))
+    return bt.backtest(grid, build_training_set(grid, context_for), waits, origins, horizons, context_for)
 
-    points = bt.backtest(history, bt.NO_TARGET_CONTEXTS, _waits(history), [ORIGIN], [1, 3])
+
+def test_backtest_emits_one_point_per_ride_slot_for_the_requested_horizons():
+    points = _run(_waits(ISSUE, 30), [ORIGIN], [1, 3])
 
     assert {p.horizon_days for p in points} == {1, 3}
     assert {p.slot.astimezone(PARK_TZ).date() for p in points} == {ISSUE + timedelta(days=1), ISSUE + timedelta(days=3)}
@@ -149,61 +143,42 @@ def test_backtest_emits_one_point_per_ride_slot_for_the_requested_horizons():
 
 
 def test_horizon_zero_covers_only_the_slots_left_after_the_issue_time():
-    history = compute_lag_features(_history(ISSUE, 30))
-
-    points = bt.backtest(history, bt.NO_TARGET_CONTEXTS, _waits(history), [ORIGIN], [0])
+    points = _run(_waits(ISSUE, 30), [ORIGIN], [0])
 
     # 22:17 PST: only 22:30, 23:00 and 23:30 remain in the issue day.
     assert sorted({p.slot for p in points}) == [_local(ISSUE, 22, 30), _local(ISSUE, 23), _local(ISSUE, 23, 30)]
 
 
-def test_nothing_at_or_after_the_origin_changes_the_points():
-    past = _history(ISSUE, 30)
-    future = [
-        r.model_copy(update={"recorded_at": r.recorded_at + timedelta(days=30), "wait_time": 299})
-        for r in past
-    ]
-    with_future = compute_lag_features(past + future)
-    without_future = compute_lag_features(past)
-    waits_future = {**_waits(past), **{k: _w(299) for k in _waits(future)}}
-
-    a = bt.backtest(with_future, bt.NO_TARGET_CONTEXTS, waits_future, [ORIGIN], [1, 7])
-    b = bt.backtest(without_future, bt.NO_TARGET_CONTEXTS, _waits(past), [ORIGIN], [1, 7])
-
-    assert a == b
-
-
-def test_training_sees_only_records_before_the_origin(monkeypatch):
-    latest = []
+def test_training_uses_rows_before_the_issue_date_without_cv(monkeypatch):
+    cuts = []
     real = bt.train_ride_models
 
-    def spy(records, cross_validate=True):
-        latest.append(max(r.recorded_at for r in records))
+    def spy(grid, training, before_day, ride_keys=None, cross_validate=True):
+        cuts.append(grid.day(before_day))
         assert cross_validate is False
-        return real(records, cross_validate=cross_validate)
+        return real(grid, training, before_day, ride_keys, cross_validate=cross_validate)
 
     monkeypatch.setattr(bt, "train_ride_models", spy)
-    history = compute_lag_features(_history(ISSUE + timedelta(days=10), 40))
     origins = [ORIGIN, ORIGIN + timedelta(days=3)]
+    _run(_waits(ISSUE + timedelta(days=10), 40), origins, [1])
 
-    bt.backtest(history, bt.NO_TARGET_CONTEXTS, _waits(history), origins, [1])
-
-    assert len(latest) == 2
-    assert all(seen < origin for seen, origin in zip(latest, origins))
+    assert cuts == [ISSUE, ISSUE + timedelta(days=3)]
 
 
 def test_a_ride_stale_at_the_origin_gets_no_points():
-    fresh = _history(ISSUE, 30, rides=(1,))
-    stale = _history(ISSUE - timedelta(days=10), 20, rides=(2,))
-    history = compute_lag_features(fresh + stale)
-
-    points = bt.backtest(history, bt.NO_TARGET_CONTEXTS, _waits(history), [ORIGIN], [1])
-
-    assert {p.ride_id for p in points} == {1}
+    waits = {**_waits(ISSUE, 30, rides=(1,)), **_waits(ISSUE - timedelta(days=10), 20, rides=(2,))}
+    assert {p.ride_id for p in _run(waits, [ORIGIN], [1])} == {1}
 
 
-def test_no_origins_means_no_points():
-    assert bt.backtest(compute_lag_features(_history(ISSUE, 5)), {}, {}, [], [1]) == []
+def test_an_origin_with_no_active_ride_is_skipped():
+    waits = _waits(ISSUE - timedelta(days=30), 20)
+    assert _run(waits, [ORIGIN], [1]) == []
+
+
+def test_no_origins_or_no_horizons_means_no_points():
+    waits = _waits(ISSUE, 5)
+    assert _run(waits, [], [1]) == []
+    assert _run(waits, [ORIGIN], []) == []
 
 
 def test_origins_are_the_nightly_runs_for_the_given_pacific_issue_dates():
@@ -216,6 +191,22 @@ def test_origins_are_the_nightly_runs_for_the_given_pacific_issue_dates():
         datetime(2026, 11, 8, 6, 17, tzinfo=timezone.utc),
     ]
     assert [o.astimezone(PARK_TZ).date() for o in origins] == [date(2026, 11, 1), date(2026, 11, 4), date(2026, 11, 7)]
+
+
+def test_local_time_origins_are_that_pacific_time_on_each_issue_date_across_dst():
+    origins = bt.nightly_origins(date(2026, 10, 31), date(2026, 11, 2), every_days=1, local_time=time(6, 0))
+
+    assert origins == [
+        datetime(2026, 10, 31, 13, 0, tzinfo=timezone.utc),  # PDT
+        datetime(2026, 11, 1, 14, 0, tzinfo=timezone.utc),   # PST from the fall-back day
+        datetime(2026, 11, 2, 14, 0, tzinfo=timezone.utc),
+    ]
+    assert [o.astimezone(PARK_TZ).date() for o in origins] == [date(2026, 10, 31), date(2026, 11, 1), date(2026, 11, 2)]
+
+
+def test_local_time_origins_respect_every():
+    origins = bt.nightly_origins(date(2026, 3, 1), date(2026, 3, 10), every_days=4, local_time=time(6, 0))
+    assert [o.astimezone(PARK_TZ).strftime("%m-%d %H:%M") for o in origins] == ["03-01 06:00", "03-05 06:00", "03-09 06:00"]
 
 
 def test_nightly_run_time_matches_the_train_workflow():
@@ -233,12 +224,8 @@ def test_nightly_origins_reject_an_empty_range_and_a_bad_step():
         bt.nightly_origins(date(2026, 11, 1), date(2026, 11, 7), every_days=0)
 
 
-def test_a_morning_origin_replays_most_of_the_issue_day_at_horizon_zero():
-    """Real runs have started hours late, e.g. 06:30 PST, before the 08:00 slot."""
-    history = compute_lag_features(_history(ISSUE - timedelta(days=1), 30))
-    morning = _local(ISSUE, 6, 30)
-
-    points = bt.backtest(history, bt.NO_TARGET_CONTEXTS, _waits(history), [morning], [0])
+def test_a_morning_origin_covers_every_slot_of_the_issue_day_at_horizon_zero():
+    points = _run(_waits(ISSUE - timedelta(days=1), 30), [_local(ISSUE, 6, 0)], [0])
 
     slots = sorted({p.slot for p in points})
     assert slots[0] == _local(ISSUE, 8) and slots[-1] == _local(ISSUE, 23, 30)
@@ -370,66 +357,63 @@ def test_report_shows_a_dash_where_a_horizon_has_no_numbers():
 # Slot contexts as of the issue date
 # ---------------------------------------------------------------------------
 
-def _spy_predictions(monkeypatch):
-    """Record the context passed for every slot, keyed by the slot's park date."""
-    seen: dict = {}
-    real = bt.predict_for_ride
+def _spy_context(near, far, use_weather=True):
+    stored = {(16, near.isoformat()): DateContext(tier=4, has_special_event=False, temp_high=99.0, temp_low=98.0, precip_mm=50.0)}
+    observed = {near: Weather(61.0, 44.0, 0.0), far: Weather(55.0, 40.0, 9.0)}
+    real = as_of_context_for(stored, observed, use_weather)
+    seen = {}
 
-    def spy(tm, ride_id, slots, contexts, lags, park_id):
-        for slot, context in zip(slots, contexts):
-            seen[slot.astimezone(PARK_TZ).date()] = context
-        return real(tm, ride_id, slots, contexts, lags, park_id)
-
-    monkeypatch.setattr(bt, "predict_for_ride", spy)
-    return seen
+    def context_for(park_id, target, issue):
+        seen[(target, issue)] = real(park_id, target, issue)
+        return seen[(target, issue)]
+    return context_for, seen
 
 
-def test_slots_get_observed_weather_near_and_climatology_far(monkeypatch):
-    seen = _spy_predictions(monkeypatch)
+def test_slots_get_observed_weather_near_and_climatology_far():
     near, far = ISSUE + timedelta(days=1), ISSUE + timedelta(days=28)
-    targets = bt.TargetContexts(
-        stored={(16, near.isoformat()): DateContext(tier=4, has_special_event=False, temp_high=99.0, temp_low=98.0, precip_mm=50.0)},
-        observed={near: Weather(61.0, 44.0, 0.0), far: Weather(55.0, 40.0, 9.0)},
-    )
-    history = compute_lag_features(_history(ISSUE, 30))
+    context_for, seen = _spy_context(near, far)
 
-    bt.backtest(history, targets, _waits(history), [ORIGIN], [1, 28])
+    _run(_waits(ISSUE, 30), [ORIGIN], [1, 28], context_for)
 
-    assert seen[near] == DateContext(tier=4, has_special_event=False, temp_high=61.0, temp_low=44.0, precip_mm=0.0)
+    assert seen[(near, ISSUE)] == DateContext(tier=4, has_special_event=False, temp_high=61.0, temp_low=44.0, precip_mm=0.0)
     expected_far = climatology(far)
-    assert seen[far] == DateContext(temp_high=expected_far.temp_high, temp_low=expected_far.temp_low,
-                                    precip_mm=expected_far.precip_mm)
+    assert seen[(far, ISSUE)] == DateContext(temp_high=expected_far.temp_high, temp_low=expected_far.temp_low,
+                                             precip_mm=expected_far.precip_mm)
 
 
-def test_slots_with_nothing_known_have_unknown_context(monkeypatch):
-    seen = _spy_predictions(monkeypatch)
-    history = compute_lag_features(_history(ISSUE, 30))
+def test_without_weather_no_weather_reaches_training_or_slots():
+    near, far = ISSUE + timedelta(days=1), ISSUE + timedelta(days=28)
+    context_for, seen = _spy_context(near, far, use_weather=False)
 
-    bt.backtest(history, bt.NO_TARGET_CONTEXTS, _waits(history), [ORIGIN], [1])
+    _run(_waits(ISSUE, 30), [ORIGIN], [1, 28], context_for)
 
-    assert seen[ISSUE + timedelta(days=1)] == DateContext()
+    assert seen and all(c.temp_high is None and c.precip_mm is None for c in seen.values())
+    assert seen[(near, ISSUE)].tier == 4
 
 
-def test_without_weather_no_weather_reaches_training_or_slots(monkeypatch):
-    seen = _spy_predictions(monkeypatch)
-    trained_on = []
-    real_train = bt.train_ride_models
+def test_cli_accepts_an_origin_local_time():
+    args = bt._parse_args(["--first-issue", "2026-11-01", "--last-issue", "2026-11-02", "--origin-local-time", "06:00"])
+    assert args.origin_local_time == time(6, 0)
+    assert bt.resolve_origins(None, args) == bt.nightly_origins(date(2026, 11, 1), date(2026, 11, 2), 1, time(6, 0))
+    assert bt.origin_label(args) == "06:00 Pacific on each issue date"
 
-    def train_spy(records, cross_validate=True):
-        trained_on.extend(r.context for r in records)
-        return real_train(records, cross_validate=cross_validate)
 
-    monkeypatch.setattr(bt, "train_ride_models", train_spy)
-    weathered = DateContext(tier=3, has_special_event=False, temp_high=70.0, temp_low=50.0, precip_mm=0.0)
-    history = compute_lag_features([r.model_copy(update={"context": weathered}) for r in _history(ISSUE, 30)])
-    near = ISSUE + timedelta(days=1)
-    targets = bt.TargetContexts({(16, near.isoformat()): weathered}, {near: Weather(61.0, 44.0, 0.0)})
+@pytest.mark.parametrize("value", ["6am", "25:00", "06:00+00:00"])
+def test_cli_rejects_a_bad_origin_local_time(value, capsys):
+    with pytest.raises(SystemExit):
+        bt._parse_args(["--first-issue", "2026-11-01", "--last-issue", "2026-11-02", "--origin-local-time", value])
 
-    bt.backtest(history, targets, _waits(history), [ORIGIN], [1, 28], use_weather=False)
 
-    assert trained_on and all(c == DateContext(tier=3, has_special_event=False) for c in trained_on)
-    assert seen[near] == DateContext(tier=3, has_special_event=False)
-    assert seen[ISSUE + timedelta(days=28)] == DateContext()
+def test_cli_rejects_an_origin_local_time_with_production_origins(capsys):
+    with pytest.raises(SystemExit):
+        bt._parse_args(["--first-issue", "2026-11-01", "--last-issue", "2026-11-03",
+                        "--origins", "production", "--origin-local-time", "06:00"])
+    assert "--origin-local-time applies to --origins nightly only" in capsys.readouterr().err
+
+
+def test_report_names_a_local_time_origin_label():
+    text = bt.format_report(_report(origin_source="nightly", origin_label="06:00 Pacific on each issue date"))
+    assert "origins: 06:00 Pacific on each issue date" in text
 
 
 def test_cli_passes_the_model_version_and_the_weather_switch():

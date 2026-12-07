@@ -1,25 +1,28 @@
-"""Training-data loading, feature engineering and forecast writing.
+"""Training-data loading, forecasting and forecast writing.
 
-Owned by train.py, the only job that writes DailyForecast rows.
+Owned by train.py, the only job that writes DailyForecast rows. Every input is
+the HourlyWait view (open-hour means, raw and archived alike); features come
+from features.py, the one builder shared with the backtest.
 """
 
 import logging
 import json
+import time as clock
 import uuid
 from collections import defaultdict
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
+from typing import Iterable
 
 import numpy as np
 
-from common import PARK_TZ, WINDOW_MINUTES, as_utc, forecast_date, park_date_key, park_hour
+from common import PARK_TZ, WINDOW_MINUTES, RideDaySummary, as_utc, forecast_date, park_date_key, park_hour, ride_day_summaries
 from model import (
     CROWD_CALIBRATION_PERCENTILES,
     CROWD_DAILY_SCORE_PERCENTILE,
-    HEADLINER_RIDE_IDS,
     _compute_crowd_score,
     build_crowd_calibration,
-    predict_for_ride,
+    predict_waits,
     resolve_headliner_ids,
     train_ride_models,
 )
@@ -28,24 +31,35 @@ from baseline import (
     BASELINE_LOOKBACK_DAYS,
     BASELINE_VERSION,
     baseline_ride_day_rows,
-    fetch_hourly_waits,
     issue_date_of,
 )
 from date_context import (
     SERVING_COVERAGE_DAYS,
+    context_as_of,
     context_coverage,
     coverage_shortfalls,
-    training_context,
+    with_weather,
 )
-from schemas import DateContext, LagFeatures, RideForecast, RideHistory
-from weather import fetch_weather_observations
+from features import (
+    FEATURE_LOOKBACK_DAYS,
+    ContextFor,
+    HourlyWaits,
+    WaitGrid,
+    build_training_set,
+    feature_matrix,
+    fetch_hourly_waits,
+    serving_rows,
+)
+from schemas import DateContext, RideForecast
+from weather import Weather, fetch_weather_observations
 
 logger = logging.getLogger(__name__)
 
 FORECAST_SLOTS_PER_DAY = 24 * 60 // WINDOW_MINUTES
-MODEL_VERSION = "xgboost-per-ride-v2"
-# v2: derived holiday flags, observed training weather, NaN for unknown context.
-FEATURE_VERSION = "park-aware-calendar-weather-lags-v2"
+MODEL_VERSION = "xgboost-per-ride-v3"
+# v3: issue-date features (lags read only days before the issue date, horizon
+# rows, seasonal-naive feature), hourly open-only training rows from HourlyWait.
+FEATURE_VERSION = "issue-date-hourly-v3"
 EVALUATION_HORIZONS = {
     0: "same_day",
     1: "1_day",
@@ -55,7 +69,7 @@ EVALUATION_HORIZONS = {
     28: "28_days",
 }
 
-# Midnight–7:59 AM Pacific has little useful training signal.
+# Midnight–7:59 AM Pacific has little useful signal; no slot is forecast then.
 PARK_CLOSED_LOCAL_HOURS = frozenset(range(0, 8))
 _CONFIG_PATH = Path(__file__).resolve().parent / "../src/lib/ride-config.json"
 
@@ -100,22 +114,24 @@ STALE_RIDE_DAYS = parse_stale_ride_days(_load_config())
 
 
 def active_ride_keys(
-    history: list[RideHistory],
+    waits: HourlyWaits,
     now: datetime,
     stale_days: int = STALE_RIDE_DAYS,
 ) -> frozenset[tuple[int, int]]:
-    """(park_id, ride_id) pairs with an open observation in the last `stale_days` days.
+    """(park_id, ride_id) pairs with an open hour starting in the last `stale_days` days.
 
-    The cutoff is inclusive. Closed observations do not count: queue-times keeps
-    listing a ride through a months-long refurbishment, reporting it closed.
-    A ride outside this set gets no forecast, stays inactive in RideCatalog and
-    is left out of the crowd score.
+    The cutoff is inclusive and only hours that started before `now` count.
+    Closed hours are not in HourlyWaits at all: queue-times keeps listing a
+    ride through a months-long refurbishment, reporting it closed. A ride
+    outside this set gets no forecast, stays inactive in RideCatalog and is
+    left out of the crowd score.
     """
-    cutoff = as_utc(now) - timedelta(days=stale_days)
+    now = as_utc(now)
+    cutoff = now - timedelta(days=stale_days)
     return frozenset(
-        (r.park_id, r.ride_id)
-        for r in history
-        if r.is_open and as_utc(r.recorded_at) >= cutoff
+        (park_id, ride_id)
+        for park_id, ride_id, day, hour in waits
+        if cutoff <= datetime.combine(day, time(hour), tzinfo=PARK_TZ) <= now
     )
 
 
@@ -140,17 +156,6 @@ def build_forecast_slots(now: datetime, days: int = 1) -> list[datetime]:
     return slots
 
 
-# The training reads carry only stable identifiers and measurements; names are
-# loaded once per (park, ride) pair. `windowedAt`, not collection time, is the
-# canonical observation slot used by predictions and accuracy joins.
-RAW_HISTORY_SQL = 'SELECT "parkId", "rideId", "waitTime", "isOpen", "windowedAt" FROM "WaitTimeRecord"'
-
-ARCHIVE_HISTORY_SQL = """
-    SELECT "parkId", "rideId", "avgWait", "isOpen", date::date, hour
-    FROM "HourlyWaitSummary"
-    WHERE date >= NOW() - INTERVAL '3 years'
-"""
-
 # Latest name per ride across both tables; five rides have been renamed.
 RIDE_NAMES_SQL = """
     SELECT DISTINCT ON ("parkId", "rideId") "parkId", "rideId", "rideName", "landName"
@@ -173,163 +178,25 @@ def fetch_ride_names(conn) -> dict[tuple[int, int], tuple[str, str]]:
         }
 
 
-def fetch_raw_history(conn, names: dict[tuple[int, int], tuple[str, str]]) -> list[RideHistory]:
-    with conn.cursor() as cur:
-        cur.execute(RAW_HISTORY_SQL)
-        return [
-            RideHistory(
-                park_id=park_id, ride_id=ride_id,
-                ride_name=names[(park_id, ride_id)][0], land_name=names[(park_id, ride_id)][1],
-                wait_time=wait_time, is_open=is_open, recorded_at=as_utc(windowed_at),
-            )
-            for park_id, ride_id, wait_time, is_open, windowed_at in cur.fetchall()
-        ]
+def is_excluded(park_id: int, ride_id: int, names: dict[tuple[int, int], tuple[str, str]]) -> bool:
+    """True for a ride ride-config.json excludes from collection, by ID or by its newest name."""
+    name = names.get((park_id, ride_id), ("", ""))[0]
+    return (park_id, ride_id) in EXCLUDED_RIDE_KEYS or (park_id, name) in EXCLUDED_RIDE_NAMES
 
 
-def fetch_hourly_archive(conn, names: dict[tuple[int, int], tuple[str, str]]) -> list[RideHistory]:
-    """HourlyWaitSummary rows; each stands for one Pacific-local hour, rebuilt as UTC."""
-    with conn.cursor() as cur:
-        cur.execute(ARCHIVE_HISTORY_SQL)
-        return [
-            RideHistory(
-                park_id=park_id, ride_id=ride_id,
-                ride_name=names[(park_id, ride_id)][0], land_name=names[(park_id, ride_id)][1],
-                wait_time=round(avg_wait), is_open=is_open,
-                recorded_at=datetime.combine(park_date, time(hour), tzinfo=PARK_TZ).astimezone(timezone.utc),
-            )
-            for park_id, ride_id, avg_wait, is_open, park_date, hour in cur.fetchall()
-        ]
-
-
-def fetch_training_history(conn) -> list[RideHistory]:
-    """Every unarchived raw row plus three years of hourly archive.
-
-    Raw rows are read with no time filter. archive.py removes a raw row in the
-    same statement that folds it into HourlyWaitSummary, so the two tables
-    never overlap and never leave a gap, however late archive runs.
+def load_hourly_history(conn) -> tuple[HourlyWaits, dict[tuple[int, int], tuple[str, str]]]:
+    """Every open hour from HourlyWait, without excluded rides, and the rides' names.
 
     The caller's transaction must be REPEATABLE READ (generate_forecasts sets
-    it): under READ COMMITTED an archive committing between these reads would
-    count the same rows once raw and once archived, or look up a ride name
-    that is not in the name snapshot.
+    it), so the names and the waits come from the same snapshot.
     """
     names = fetch_ride_names(conn)
-    return fetch_raw_history(conn, names) + fetch_hourly_archive(conn, names)
-
-
-def compute_lag_features(history: list[RideHistory]) -> list[RideHistory]:
-    """Enrich training records with lag and rolling statistics via dict lookups.
-
-    Uses Python dict lookups rather than SQL LAG() to correctly handle gaps
-    (closed days, missing data) without producing wrong values.
-    """
-    # (park_id, ride_id, date_str_pacific, hour) -> avg_wait
-    lookup: dict[tuple[int, int, str, int], float] = {}
-    for r in history:
-        pdt = r.recorded_at.astimezone(PARK_TZ)
-        key = (r.park_id, r.ride_id, pdt.strftime("%Y-%m-%d"), pdt.hour)
-        lookup[key] = r.wait_time
-
-    enriched: list[RideHistory] = []
-    for r in history:
-        pdt = r.recorded_at.astimezone(PARK_TZ)
-        d = pdt.date()
-        h = pdt.hour
-
-        lag_7d = lookup.get((r.park_id, r.ride_id, str(d - timedelta(days=7)), h), float("nan"))
-        lag_14d = lookup.get((r.park_id, r.ride_id, str(d - timedelta(days=14)), h), float("nan"))
-
-        # 7-day rolling mean/std: average over same hour for prior 7 calendar days
-        week_waits: list[float] = []
-        for days_back in range(1, 8):
-            w = lookup.get((r.park_id, r.ride_id, str(d - timedelta(days=days_back)), h))
-            if w is not None:
-                week_waits.append(w)
-
-        # Imputing r.wait_time here would leak the label into the feature: for
-        # every row with no prior-week history the model could read the answer
-        # off rolling_7d_mean. Preserve an empty window as NaN instead. This
-        # matches inference, where a future source wait is unavailable, and
-        # lets XGBoost route missing values explicitly rather than treating
-        # them as a real zero-minute wait.
-        rolling_mean = float(np.mean(week_waits)) if week_waits else float("nan")
-        rolling_std = float(np.std(week_waits)) if week_waits else float("nan")
-
-        existing = r.lag_features or LagFeatures()
-        new_lag = LagFeatures(
-            lag_7d_wait=lag_7d,
-            lag_14d_wait=lag_14d,
-            rolling_7d_mean=rolling_mean,
-            rolling_7d_std=rolling_std,
-            pct_rides_open=existing.pct_rides_open,
-            is_headliner_open=existing.is_headliner_open,
-        )
-        enriched.append(r.model_copy(update={"lag_features": new_lag}))
-
-    return enriched
-
-
-def attach_cross_ride_features(
-    history: list[RideHistory],
-    headliner_ids: frozenset,
-) -> list[RideHistory]:
-    """Compute pct_rides_open and is_headliner_open from concurrent records."""
-    slot_stats: dict = defaultdict(lambda: {"open": 0, "total": 0, "headliner_open": False})
-    for r in history:
-        slot = (r.park_id, r.recorded_at.astimezone(PARK_TZ).replace(minute=0, second=0, microsecond=0))
-        slot_stats[slot]["total"] += 1
-        if r.is_open:
-            slot_stats[slot]["open"] += 1
-        if r.ride_id in headliner_ids and r.is_open:
-            slot_stats[slot]["headliner_open"] = True
-
-    enriched: list[RideHistory] = []
-    for r in history:
-        slot = (r.park_id, r.recorded_at.astimezone(PARK_TZ).replace(minute=0, second=0, microsecond=0))
-        stats = slot_stats[slot]
-        total = stats["total"]
-        pct_open = stats["open"] / total if total > 0 else 1.0
-        headliner_open = 1.0 if stats["headliner_open"] else 0.0
-
-        existing = r.lag_features or LagFeatures()
-        new_lag = existing.model_copy(update={
-            "pct_rides_open": pct_open,
-            "is_headliner_open": headliner_open,
-        })
-        enriched.append(r.model_copy(update={"lag_features": new_lag}))
-
-    return enriched
-
-
-def compute_cross_ride_profile(
-    history: list[RideHistory],
-) -> dict[tuple[int, int], tuple[float, float]]:
-    """(park ID, park hour) -> availability profile observed in training.
-
-    Future slots have no live open/closed data, so the prediction path has to
-    impute these two features. Imputing a constant 1.0 feeds the model a value
-    it rarely saw while training (rides break down; the park is not fully open
-    at 8am), which is train/serve skew: the same feature carries a different
-    distribution at inference than it did at fit time. Imputing the training
-    mean for that hour keeps both sides on the same distribution.
-
-    Requires history already enriched by attach_cross_ride_features.
-    """
-    by_hour: dict[tuple[int, int], list[tuple[float, float]]] = defaultdict(list)
-    for r in history:
-        lag = r.lag_features
-        if lag is None:
-            continue
-        hour = r.recorded_at.astimezone(PARK_TZ).hour
-        by_hour[(r.park_id, hour)].append((lag.pct_rides_open, lag.is_headliner_open))
-
-    return {
-        hour: (
-            float(np.mean([p for p, _ in vals])),
-            float(np.mean([h for _, h in vals])),
-        )
-        for hour, vals in by_hour.items()
+    waits = {
+        key: wait for key, wait in fetch_hourly_waits(conn).items()
+        if not is_excluded(key[0], key[1], names)
     }
+    logger.info("Loaded %d open hours for %d rides", len(waits), len({(p, r) for p, r, _, _ in waits}))
+    return waits, names
 
 
 def fetch_date_contexts(
@@ -371,175 +238,36 @@ def _optional_float(value) -> float | None:
     return None if value is None else float(value)
 
 
-def _impute_cross_ride(
-    profile: dict[tuple[int, int], tuple[float, float]] | None,
-    park_id: int,
-    hour: int,
-) -> tuple[float, float]:
-    """Cross-ride feature values for a future slot at `hour`.
-
-    Falls back to the profile's overall mean for an hour never seen in training
-    (e.g. an early slot on a day the park opens earlier than usual), and only
-    then to neutral constants.
-    """
-    if not profile:
-        return 1.0, 1.0 if HEADLINER_RIDE_IDS else 0.0
-    if (park_id, hour) in profile:
-        return profile[(park_id, hour)]
-    park_values = [values for (profile_park_id, _), values in profile.items() if profile_park_id == park_id]
-    values = park_values or list(profile.values())
-    return (
-        float(np.mean([p for p, _ in values])),
-        float(np.mean([h for _, h in values])),
+def fetch_day_contexts(conn, park_ids: Iterable[int], days: Iterable[date]) -> dict[tuple[int, str], DateContext]:
+    """Stored DateContext rows for every park × park date given (see fetch_date_contexts)."""
+    park_ids, days = sorted(set(park_ids)), sorted(set(days))
+    if not park_ids or not days:
+        return {}
+    return fetch_date_contexts(
+        conn, [(park_id, datetime.combine(day, time(12), tzinfo=PARK_TZ)) for day in days for park_id in park_ids],
     )
 
 
-def build_prediction_lag_features(
-    conn,
-    ride_keys: list[tuple[int, int]],
-    slots: list[datetime],
-    cross_ride_profile: dict[tuple[int, int], tuple[float, float]] | None = None,
-) -> dict[tuple[int, int, str, int], LagFeatures]:
-    """Fetch available historical lag features for future prediction slots.
+def as_of_context_for(
+    stored: dict[tuple[int, str], DateContext],
+    observed: dict[date, Weather],
+    use_weather: bool = True,
+) -> ContextFor:
+    """What a run issued on the issue date could know about a target day (context_as_of).
 
-    For each (ride_id, slot), looks up the 7-day and 14-day prior waits and
-    computes a rolling 7-day mean/std. The lookup includes both archived and
-    recent raw waits: archive.py guarantees those sources do not overlap.
-
-    A missing lookup stays NaN, never 0.0. For a multi-day forecast, the
-    source date for a lag may still be in the future, so treating it as a
-    zero-minute wait creates train/serve skew. XGBoost handles NaN natively.
-
-    pct_rides_open and is_headliner_open cannot be observed for a future slot.
-    Pass `cross_ride_profile` (from compute_cross_ride_profile) to impute them
-    with the training mean for that park hour. Without it they fall back to
-    neutral constants, which is the skew this parameter exists to avoid — so
-    production callers should always pass it.
+    Training rows and every backtest row use this: the stored tier and event,
+    observed weather standing in for the forecast up to 16 days ahead, and
+    climatology beyond. use_weather=False makes weather unknown (the ablation).
     """
-    if not ride_keys or not slots:
-        return {}
-    lookup = fetch_prediction_lag_lookup(conn, ride_keys, slots)
-    return lag_features_for_slots(lookup, ride_keys, slots, cross_ride_profile)
+    def context_for(park_id: int, target: date, issue: date) -> DateContext:
+        context = context_as_of(stored.get((park_id, target.isoformat())), observed.get(target), target, issue)
+        return context if use_weather else with_weather(context, None)
+    return context_for
 
 
-LagLookup = dict[tuple[int, int, str, int], float]  # (park, ride, park date, park hour) -> wait
-
-
-def _lag_source_dates(slots: list[datetime]) -> set[str]:
-    """Park dates a slot's lag features can read: 1 to 14 days before it."""
-    dates_needed: set[str] = set()
-    for slot in slots:
-        d = as_utc(slot).astimezone(PARK_TZ).date()
-        for days_back in range(1, 15):
-            dates_needed.add(str(d - timedelta(days=days_back)))
-    return dates_needed
-
-
-def fetch_prediction_lag_lookup(
-    conn,
-    ride_keys: list[tuple[int, int]],
-    slots: list[datetime],
-) -> LagLookup:
-    """Hourly waits the prediction lags read, from the archive and recent raw rows.
-
-    Archive buckets carry their open-only average (0 for a closed bucket). Raw
-    hours average every sample, closed ones included. That mismatch is
-    production behaviour that the P3 feature rewrite replaces with HourlyWait;
-    serving_lag_lookup_from_history reproduces it exactly so the backtest
-    scores what production actually serves.
-    """
-    dates_needed = list(_lag_source_dates(slots))
-    park_ids = list({park_id for park_id, _ in ride_keys})
-    ride_ids = list({ride_id for _, ride_id in ride_keys})
-    archive_sql = """
-        SELECT "parkId", "rideId", date::date, hour, "avgWait"
-        FROM "HourlyWaitSummary"
-        WHERE date::date = ANY(%s)
-          AND "rideId" = ANY(%s)
-          AND "parkId" = ANY(%s)
-    """
-    raw_sql = """
-        SELECT
-            "parkId", "rideId",
-            ("windowedAt" AT TIME ZONE 'UTC' AT TIME ZONE 'America/Los_Angeles')::date AS date,
-            EXTRACT(HOUR FROM ("windowedAt" AT TIME ZONE 'UTC' AT TIME ZONE 'America/Los_Angeles'))::int AS hour,
-            AVG("waitTime")::float AS "avgWait"
-        FROM "WaitTimeRecord"
-        WHERE "rideId" = ANY(%s)
-          AND "parkId" = ANY(%s)
-          AND ("windowedAt" AT TIME ZONE 'UTC' AT TIME ZONE 'America/Los_Angeles')::date = ANY(%s)
-        GROUP BY 1, 2, 3, 4
-    """
-    lookup: LagLookup = {}
-    with conn.cursor() as cur:
-        cur.execute(archive_sql, (dates_needed, ride_ids, park_ids))
-        for park_id, ride_id, d, hour, avg_wait in cur.fetchall():
-            lookup[(park_id, ride_id, str(d), hour)] = float(avg_wait)
-        cur.execute(raw_sql, (ride_ids, park_ids, dates_needed))
-        for park_id, ride_id, d, hour, avg_wait in cur.fetchall():
-            lookup[(park_id, ride_id, str(d), hour)] = float(avg_wait)
-    return lookup
-
-
-def serving_lag_lookup_from_history(history: list[RideHistory], issued_at: datetime) -> LagLookup:
-    """The lookup fetch_prediction_lag_lookup would have returned at `issued_at`.
-
-    Only records strictly before `issued_at` are used, so a backtest never sees
-    the future. Records are averaged per (park, ride, park date, park hour),
-    closed ones included: a raw hour averages its 30-minute samples exactly as
-    the raw SQL does, and an archived hour is a single record (its open-only
-    average, rounded by fetch_hourly_archive). archive.py never lets the two
-    share an hour.
-    """
-    cutoff = as_utc(issued_at)
-    sums: dict[tuple[int, int, str, int], list[float]] = defaultdict(lambda: [0.0, 0])
-    for r in history:
-        if as_utc(r.recorded_at) >= cutoff:
-            continue
-        local = as_utc(r.recorded_at).astimezone(PARK_TZ)
-        acc = sums[(r.park_id, r.ride_id, local.strftime("%Y-%m-%d"), local.hour)]
-        acc[0] += r.wait_time
-        acc[1] += 1
-    return {key: total / count for key, (total, count) in sums.items()}
-
-
-def lag_features_for_slots(
-    lookup: LagLookup,
-    ride_keys: list[tuple[int, int]],
-    slots: list[datetime],
-    cross_ride_profile: dict[tuple[int, int], tuple[float, float]] | None = None,
-) -> dict[tuple[int, int, str, int], LagFeatures]:
-    """Prediction lag features for every (ride, slot), from an hourly lookup.
-
-    The one implementation shared by the nightly job (DB lookup) and the
-    backtest (in-memory lookup cut at the issue time).
-    """
-    result: dict[tuple[int, int, str, int], LagFeatures] = {}
-    for slot in slots:
-        ps = as_utc(slot).astimezone(PARK_TZ)
-        date_str = ps.strftime("%Y-%m-%d")
-        d = ps.date()
-        h = ps.hour
-        for park_id, ride_id in ride_keys:
-            lag_7d = lookup.get((park_id, ride_id, str(d - timedelta(days=7)), h), float("nan"))
-            lag_14d = lookup.get((park_id, ride_id, str(d - timedelta(days=14)), h), float("nan"))
-            week_waits = [
-                lookup[(park_id, ride_id, str(d - timedelta(days=db)), h)]
-                for db in range(1, 8)
-                if (park_id, ride_id, str(d - timedelta(days=db)), h) in lookup
-            ]
-            rolling_mean = float(np.mean(week_waits)) if week_waits else float("nan")
-            rolling_std = float(np.std(week_waits)) if week_waits else float("nan")
-            pct_open, headliner_open = _impute_cross_ride(cross_ride_profile, park_id, h)
-            result[(park_id, ride_id, date_str, h)] = LagFeatures(
-                lag_7d_wait=lag_7d,
-                lag_14d_wait=lag_14d,
-                rolling_7d_mean=rolling_mean,
-                rolling_7d_std=rolling_std,
-                pct_rides_open=pct_open,
-                is_headliner_open=headliner_open,
-            )
-    return result
+def stored_context_for(stored: dict[tuple[int, str], DateContext]) -> ContextFor:
+    """The nightly forecast's view: the DateContext rows as the sync wrote them (forecast weather)."""
+    return lambda park_id, target, issue: stored.get((park_id, target.isoformat()))
 
 
 def upsert_forecasts(
@@ -620,12 +348,19 @@ def upsert_ride_catalog(
 
 
 def create_model_run(
-    conn, now: datetime, trained_models: dict, stale_ride_count: int, context_coverage_metrics: dict | None = None,
+    conn,
+    now: datetime,
+    trained_models: dict,
+    stale_ride_count: int,
+    context_coverage_metrics: dict | None = None,
+    timings: dict | None = None,
 ) -> str:
     """Record only aggregate validation metadata for a reproducible scoring run.
 
     context_coverage_metrics (see serving_context_coverage) is stored as
     contextCoverage, so a failing date-context sync shows up run by run.
+    timings holds the seconds each phase took so far; record_timing adds the
+    later ones, so the headroom under the job's timeout is visible.
     """
     cv_maes = [float(model.cv_mae_minutes) for model in trained_models.values() if model.model is not None]
     metrics = {
@@ -634,8 +369,20 @@ def create_model_run(
         "meanCvMae": round(float(np.mean(cv_maes)), 3) if cv_maes else None,
         "staleRideCount": stale_ride_count,
         "contextCoverage": context_coverage_metrics,
+        "timings": dict(timings or {}),
     }
     return insert_model_run(conn, now, MODEL_VERSION, FEATURE_VERSION, metrics)
+
+
+def record_timing(conn, model_run_id: str, phase: str, seconds: float) -> None:
+    """Add one phase's duration to ModelRun.metrics.timings."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """UPDATE "ModelRun"
+               SET metrics = jsonb_set(metrics, ARRAY['timings', %s], to_jsonb(%s::float), true)
+               WHERE id = %s""",
+            (phase, round(seconds, 2), model_run_id),
+        )
 
 
 def insert_model_run(conn, now: datetime, version: str, feature_version: str, metrics: dict) -> str:
@@ -729,25 +476,31 @@ def evaluation_bucket(target_date: datetime, now: datetime) -> str | None:
     return EVALUATION_HORIZONS.get(horizon)
 
 
-def issue_evaluations(conn, model_run_id: str, ride_rows: list[tuple], now: datetime) -> int:
-    """Keep only selected forecast horizons, not every predicted 30-minute slot."""
+def issue_evaluations(conn, model_run_id: str, summaries: list[RideDaySummary], now: datetime) -> int:
+    """Record the ride-days at EVALUATION_HORIZONS, with their per-hour predictions.
+
+    predictedHourly (24 park hours, NULL where nothing was predicted) lets
+    backfill_evaluations score open hours only, as the backtest does.
+    """
     rows = []
-    for _, park_id, ride_id, target_date, avg_wait, *_ in ride_rows:
-        bucket = evaluation_bucket(target_date, now)
+    for summary in summaries:
+        bucket = evaluation_bucket(summary.target_date, now)
         if bucket is None:
             continue
         rows.append((
-            str(uuid.uuid4()), model_run_id, park_id, ride_id, target_date, bucket, avg_wait,
+            str(uuid.uuid4()), model_run_id, summary.park_id, summary.ride_id, summary.target_date, bucket,
+            summary.avg_wait, list(summary.hourly),
         ))
     if not rows:
         return 0
     sql = """
         INSERT INTO "ForecastEvaluation"
-            (id, "modelRunId", "parkId", "rideId", "targetDate", "horizonBucket", "predictedAvgWait")
-        VALUES (%s, %s, %s, %s, %s, %s, %s)
+            (id, "modelRunId", "parkId", "rideId", "targetDate", "horizonBucket", "predictedAvgWait", "predictedHourly")
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT ("modelRunId", "parkId", "rideId", "targetDate") DO UPDATE SET
             "horizonBucket" = EXCLUDED."horizonBucket",
-            "predictedAvgWait" = EXCLUDED."predictedAvgWait"
+            "predictedAvgWait" = EXCLUDED."predictedAvgWait",
+            "predictedHourly" = EXCLUDED."predictedHourly"
     """
     with conn.cursor() as cur:
         cur.executemany(sql, rows)
@@ -759,108 +512,86 @@ def issue_baseline_evaluations(
     now: datetime,
     ride_keys: list[tuple[int, int]],
     slots: list[datetime],
+    waits: HourlyWaits,
 ) -> int:
     """Record the seasonal-naive baseline for the same rides, slots and horizons.
 
     The baseline gets its own ModelRun, written only when there is at least
-    one evaluation row to hang off it. It reads HourlyWait for the
-    BASELINE_LOOKBACK_DAYS park days before the issue date, never the issue
-    date itself.
+    one evaluation row to hang off it. It reads only the
+    BASELINE_LOOKBACK_DAYS park days before the issue date of `waits`.
     """
     issue_date = issue_date_of(now)
-    waits = fetch_hourly_waits(conn, issue_date - timedelta(days=BASELINE_LOOKBACK_DAYS), issue_date)
-    rows = [
-        row for row in baseline_ride_day_rows(waits, ride_keys, slots, issue_date)
-        if evaluation_bucket(row[3], now) is not None
+    summaries = [
+        summary for summary in baseline_ride_day_rows(waits, ride_keys, slots, issue_date)
+        if evaluation_bucket(summary.target_date, now) is not None
     ]
-    if not rows:
+    if not summaries:
         return 0
     run_id = insert_model_run(
         conn, now, BASELINE_VERSION, BASELINE_FEATURE_VERSION,
-        {"rideCount": len({(row[1], row[2]) for row in rows}), "lookbackDays": BASELINE_LOOKBACK_DAYS},
+        {"rideCount": len({(s.park_id, s.ride_id) for s in summaries}), "lookbackDays": BASELINE_LOOKBACK_DAYS},
     )
-    return issue_evaluations(conn, run_id, rows, now)
+    return issue_evaluations(conn, run_id, summaries, now)
 
 
 def backfill_evaluations(conn) -> int:
-    """Fill the actual daily average for every past evaluation still missing one.
+    """Fill the actuals and open-hour errors of every past evaluation still missing one.
 
-    Actuals come from the HourlyWait view: the mean of open samples across the
-    park day, raw and archived hours alike, weighted by open-sample count so it
-    equals a plain average of the open 30-minute samples. Reading the view
-    rather than raw rows means there is no retention cap: an evaluation whose
-    raw rows have since been archived is still filled. Only (park, ride, date)
-    keys that are still pending are aggregated, so the nightly cost stays small.
-
-    A ride closed all day has no open sample and keeps a NULL actual. Today's
-    targets wait until the park day is over; filled rows are never rewritten.
+    Actuals come from the HourlyWait view, raw and archived hours alike, so
+    there is no retention cap. Per row:
+    - actualAvgWait: the day's open-sample mean (an open-sample-weighted mean
+      of its hours), and mae against predictedAvgWait as before;
+    - maeHourlyOpen: mean |predicted − actual| over the open hours that have a
+      prediction (the backtest's hourly_open);
+    - maeDailyOpen: |weighted mean prediction − weighted mean actual| over
+      those hours, weighted by open samples (the backtest's daily_open).
+    Rows recorded before predictedHourly existed keep NULL open-hour errors.
+    A ride closed all day keeps a NULL actual. Today's targets wait until the
+    park day is over; filled rows are never rewritten.
     """
     sql = """
         WITH pending AS (
-            SELECT DISTINCT "parkId", "rideId", "targetDate"
+            SELECT id, "parkId", "rideId", "targetDate", "predictedHourly"
             FROM "ForecastEvaluation"
             WHERE "actualAvgWait" IS NULL
               AND "targetDate" < DATE_TRUNC('day', NOW() AT TIME ZONE 'America/Los_Angeles')
         ),
-        actuals AS (
+        hours AS (
             SELECT
-                pending."parkId",
-                pending."rideId",
-                pending."targetDate",
-                ROUND(SUM(hourly."avgWait" * hourly."openSampleCount") / SUM(hourly."openSampleCount"))::int
-                    AS "actualAvgWait"
+                pending.id,
+                hourly."avgWait" AS actual,
+                hourly."openSampleCount" AS n,
+                pending."predictedHourly"[hourly.hour + 1] AS predicted
             FROM pending
             JOIN "HourlyWait" AS hourly
               ON hourly."parkId" = pending."parkId"
              AND hourly."rideId" = pending."rideId"
              AND hourly."parkDate" = pending."targetDate"::date
             WHERE hourly."openSampleCount" > 0
-            GROUP BY 1, 2, 3
+        ),
+        scored AS (
+            SELECT
+                id,
+                ROUND(SUM(actual * n) / SUM(n))::int AS "actualAvgWait",
+                AVG(ABS(predicted - actual)) FILTER (WHERE predicted IS NOT NULL) AS "maeHourlyOpen",
+                ABS(SUM((predicted - actual) * n) FILTER (WHERE predicted IS NOT NULL))
+                    / NULLIF(SUM(n) FILTER (WHERE predicted IS NOT NULL), 0) AS "maeDailyOpen"
+            FROM hours
+            GROUP BY id
         )
         UPDATE "ForecastEvaluation" AS evaluation
         SET
-            "actualAvgWait" = actuals."actualAvgWait",
-            mae = ABS(evaluation."predictedAvgWait" - actuals."actualAvgWait")::float
-        FROM actuals
-        WHERE evaluation."parkId" = actuals."parkId"
-          AND evaluation."rideId" = actuals."rideId"
-          AND evaluation."targetDate" = actuals."targetDate"
+            "actualAvgWait" = scored."actualAvgWait",
+            mae = ABS(evaluation."predictedAvgWait" - scored."actualAvgWait")::float,
+            "maeHourlyOpen" = scored."maeHourlyOpen",
+            "maeDailyOpen" = scored."maeDailyOpen"
+        FROM scored
+        WHERE evaluation.id = scored.id
           AND evaluation."actualAvgWait" IS NULL
     """
     with conn.cursor() as cur:
         cur.execute(sql)
         return cur.rowcount
-
-
-def load_eligible_history(conn) -> list[RideHistory]:
-    """Training history without the rides ride-config.json excludes from collection."""
-    history = [
-        record for record in fetch_training_history(conn)
-        if (record.park_id, record.ride_id) not in EXCLUDED_RIDE_KEYS
-        and (record.park_id, record.ride_name) not in EXCLUDED_RIDE_NAMES
-    ]
-    logger.info("Loaded %d eligible training records", len(history))
-    return history
-
-
-def attach_training_contexts(conn, history: list[RideHistory]) -> list[RideHistory]:
-    """Each record's context: the stored tier and event, and the observed weather of its park date.
-
-    Unknown values stay None (NaN features). Stored DateContext weather is not
-    used for training: for past dates it is a forecast or climatology, not what
-    happened.
-    """
-    if not history:
-        return []
-    stored = fetch_date_contexts(conn, [(r.park_id, r.recorded_at) for r in history])
-    park_dates = [as_utc(r.recorded_at).astimezone(PARK_TZ).date() for r in history]
-    observed = fetch_weather_observations(conn, min(park_dates), max(park_dates))
-    # One shared context per (park, date) instead of one per record: ~370k records cover ~1k such keys.
-    contexts = {
-        key: training_context(stored.get((key[0], key[1].isoformat())), observed.get(key[1]))
-        for key in {(r.park_id, day) for r, day in zip(history, park_dates)}
-    }
-    return [r.model_copy(update={"context": contexts[(r.park_id, day)]}) for r, day in zip(history, park_dates)]
 
 
 def serving_context_coverage(
@@ -886,6 +617,56 @@ def warn_on_low_serving_coverage(coverage: dict) -> None:
         )
 
 
+def training_context_coverage(
+    waits: HourlyWaits,
+    context_for: ContextFor,
+) -> dict:
+    """Known tier and weather over the (park, park date)s that have training hours, as of each day itself."""
+    days = sorted({(park_id, day) for park_id, _, day, _ in waits})
+    return context_coverage(context_for(park_id, day, day) for park_id, day in days)
+
+
+def forecast_slots(
+    grid: WaitGrid,
+    trained_models: dict,
+    slots: list[datetime],
+    issue_date: date,
+    context_for: ContextFor,
+) -> dict[tuple[int, int, datetime], RideForecast]:
+    """Every trained ride's forecast for every slot; both half-hour slots of an hour share one prediction."""
+    local = {slot: as_utc(slot).astimezone(PARK_TZ) for slot in slots}
+    targets = {(t.date(), t.hour) for t in local.values()}
+    rows, labels = serving_rows(grid, sorted(trained_models), targets, issue_date)
+    X = feature_matrix(grid, rows, context_for)
+    by_ride: dict[tuple[int, int], list[int]] = defaultdict(list)
+    for position, (key, _, _) in enumerate(labels):
+        by_ride[key].append(position)
+    predicted: dict[tuple[tuple[int, int], date, int], int] = {}
+    for key, positions in by_ride.items():
+        index = np.asarray(positions)
+        for position, wait in zip(positions, predict_waits(trained_models[key], X[index], rows.hour[index])):
+            predicted[labels[position]] = int(wait)
+    forecasts = {}
+    for slot, t in local.items():
+        for key, model in trained_models.items():
+            wait = predicted.get((key, t.date(), t.hour))
+            if wait is not None:
+                forecasts[(key[0], key[1], slot)] = RideForecast(
+                    ride_id=key[1], park_id=key[0], predicted_wait=wait, confidence=model.confidence,
+                )
+    return forecasts
+
+
+def history_grid(waits: HourlyWaits, ride_keys: Iterable[tuple[int, int]], issue_date: date) -> WaitGrid:
+    """The grid of every day before the issue date (at least FEATURE_LOOKBACK_DAYS of them)."""
+    first = min((day for _, _, day, _ in waits), default=issue_date)
+    first = min(first, issue_date - timedelta(days=FEATURE_LOOKBACK_DAYS))
+    return WaitGrid.from_waits(
+        {key: wait for key, wait in waits.items() if key[2] < issue_date},
+        ride_keys, first_day=first, last_day=issue_date - timedelta(days=1),
+    )
+
+
 def generate_forecasts(conn, now: datetime, days: int) -> int:
     """Load history, train per-ride models, and upsert `days` of DailyForecast rows.
 
@@ -895,43 +676,56 @@ def generate_forecasts(conn, now: datetime, days: int) -> int:
     the window: training on the full history only to predict nothing wastes
     the whole read. Raises when history yields no models at all, because an
     empty forecast table would otherwise be reported as a successful run.
+
+    The issue date is today's park date; every feature and every training row
+    reads only park days before it (features.py).
     """
     slots = build_forecast_slots(now, days=days)
     if not slots:
         logger.info("No open forecast slots between %s and the end of the window", now)
         return 0
 
-    # One snapshot for every read below; see fetch_training_history. This must be
+    # One snapshot for every read below; see load_hourly_history. This must be
     # the transaction's first statement, which Postgres enforces loudly.
     with conn.cursor() as cur:
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
 
-    history = load_eligible_history(conn)
+    timings: dict[str, float] = {}
+    started = clock.perf_counter()
+    issue_date = issue_date_of(now)
+    waits, names = load_hourly_history(conn)
 
     # Stale rides are dropped before anything is derived from history. Kept in,
     # a closed headliner would still occupy a headliner slot and its old waits
     # would raise the crowd-calibration anchors, while tonight's crowd index
     # leaves it out: the score would read low for the whole refurbishment.
-    history_park_ids = {r.park_id for r in history}
-    active_keys = active_ride_keys(history, now)
-    stale_keys = {(r.park_id, r.ride_id) for r in history} - active_keys
+    history_park_ids = {park_id for park_id, _, _, _ in waits}
+    active_keys = active_ride_keys(waits, now)
+    stale_keys = {(p, r) for p, r, _, _ in waits} - active_keys
     if stale_keys:
         logger.info(
             "Skipping %d stale rides with no open observation in the last %d days: %s",
             len(stale_keys), STALE_RIDE_DAYS, sorted(stale_keys),
         )
-    loaded_count = len(history)
-    history = [r for r in history if (r.park_id, r.ride_id) in active_keys]
+    known = {key: wait for key, wait in waits.items() if (key[0], key[1]) in active_keys and key[2] < issue_date}
+    grid = history_grid(known, active_keys, issue_date)
+    stored = fetch_day_contexts(
+        conn, history_park_ids | {park_id for park_id, _ in active_keys},
+        [grid.day(i) for i in range(grid.n_days)] + [as_utc(s).astimezone(PARK_TZ).date() for s in slots],
+    )
+    observed = fetch_weather_observations(conn, grid.first_day, issue_date)
+    training_context_for = as_of_context_for(stored, observed)
+    timings["load"] = clock.perf_counter() - started
 
-    history = compute_lag_features(attach_training_contexts(conn, history))
-    headliner_ids = resolve_headliner_ids(history)
-    history = attach_cross_ride_features(history, headliner_ids)
-    cross_ride_profile = compute_cross_ride_profile(history)
+    started = clock.perf_counter()
+    training = build_training_set(grid, training_context_for, before_day=grid.offset(issue_date))
+    timings["features"] = clock.perf_counter() - started
+    logger.info("Built %d training rows from %d open hours", len(training.y), len(known))
+
+    headliner_ids = resolve_headliner_ids(known)
     park_calibrations = {
-        park_id: build_crowd_calibration(
-            [r for r in history if r.park_id == park_id], headliner_ids
-        )
-        for park_id in {r.park_id for r in history}
+        park_id: build_crowd_calibration({k: w for k, w in known.items() if k[0] == park_id}, headliner_ids)
+        for park_id in {park_id for park_id, _ in active_keys}
     }
     logger.info("Resolved %d headliner rides", len(headliner_ids))
     logger.info(
@@ -940,52 +734,33 @@ def generate_forecasts(conn, now: datetime, days: int) -> int:
         {park_id: calibration.anchors for park_id, calibration in park_calibrations.items()},
     )
 
-    trained_models = train_ride_models(history)
+    started = clock.perf_counter()
+    trained_models = train_ride_models(grid, training, grid.offset(issue_date), active_keys)
+    timings["fit"] = clock.perf_counter() - started
     if not trained_models:
         # Every ride going quiet for a week means collection is broken, not
         # that the parks closed: fail so the run is logged as a failure.
         raise RuntimeError(
             f"No ride models trained: there is no open observation in the last "
-            f"{STALE_RIDE_DAYS} days across {loaded_count} history records; "
+            f"{STALE_RIDE_DAYS} days across {len(waits)} open history hours; "
             "collection may be down. Refusing to report success"
         )
     logger.info("Trained %d ride models", len(trained_models))
 
-    ride_meta: dict[tuple[int, int], dict] = {}
-    for r in history:
-        ride_meta.setdefault(
-            (r.park_id, r.ride_id),
-            {"name": r.ride_name, "land_name": r.land_name},
-        )
-
+    ride_meta = {
+        key: {"name": names[key][0], "land_name": names[key][1]}
+        for key in sorted(trained_models)
+    }
     ride_keys = list(ride_meta)
-    date_contexts = fetch_date_contexts(
-        conn,
-        [(park_id, slot) for park_id, _ in ride_keys for slot in slots],
-    )
     coverage = {
-        "training": context_coverage(r.context for r in history),
-        "serving": serving_context_coverage(date_contexts, {park_id for park_id, _ in ride_keys}, slots, now),
+        "training": training_context_coverage(known, training_context_for),
+        "serving": serving_context_coverage(stored, {park_id for park_id, _ in ride_keys}, slots, now),
     }
     warn_on_low_serving_coverage(coverage["serving"])
-    model_run_id = create_model_run(conn, now, trained_models, len(stale_keys), coverage)
-    lag_map = build_prediction_lag_features(
-        conn, ride_keys, slots, cross_ride_profile
-    )
+    model_run_id = create_model_run(conn, now, trained_models, len(stale_keys), coverage, timings)
 
-    # One XGBoost call per ride covers every slot.
-    all_ride_forecasts: dict[tuple[int, int, datetime], RideForecast] = {}
-    for (park_id, ride_id), tm in trained_models.items():
-        lags_list = [
-            lag_map.get((park_id, ride_id, park_date_key(s), park_hour(s)), LagFeatures())
-            for s in slots
-        ]
-        contexts_list = [date_contexts.get((park_id, park_date_key(s))) for s in slots]
-        for slot, f in zip(
-            slots,
-            predict_for_ride(tm, ride_id, slots, contexts_list, lags_list, park_id),
-        ):
-            all_ride_forecasts[(park_id, ride_id, slot)] = f
+    started = clock.perf_counter()
+    all_ride_forecasts = forecast_slots(grid, trained_models, slots, issue_date, stored_context_for(stored))
 
     forecasts_per_slot = []
     for slot in slots:
@@ -999,7 +774,7 @@ def generate_forecasts(conn, now: datetime, days: int) -> int:
             park_forecasts = [f for f in slot_forecasts if f.park_id == park_id]
             crowd_scores[park_id] = _compute_crowd_score(
                 park_forecasts,
-                date_contexts.get((park_id, park_date_key(slot))),
+                stored.get((park_id, park_date_key(slot))),
                 park_calibrations[park_id],
                 headliner_ids,
             )
@@ -1009,9 +784,11 @@ def generate_forecasts(conn, now: datetime, days: int) -> int:
     catalog_rows = upsert_ride_catalog(conn, ride_meta, history_park_ids)
     park_rows, ride_rows = build_serving_projection_rows(forecasts_per_slot, model_run_id)
     projection_rows = upsert_serving_projections(conn, park_rows, ride_rows)
-    issued_evaluations = issue_evaluations(conn, model_run_id, ride_rows, now)
-    baseline_evaluations = issue_baseline_evaluations(conn, now, ride_keys, slots)
+    model_summaries = ride_day_summaries({key: f.predicted_wait for key, f in all_ride_forecasts.items()})
+    issued_evaluations = issue_evaluations(conn, model_run_id, model_summaries, now)
+    baseline_evaluations = issue_baseline_evaluations(conn, now, ride_keys, slots, known)
     completed_evaluations = backfill_evaluations(conn)
+    record_timing(conn, model_run_id, "write", clock.perf_counter() - started)
     logger.info(
         "Upserted %d slot forecasts, %d catalogue rows, and %d serving projections across %d slots (%d days); "
         "issued %d model and %d baseline evaluations and completed %d",

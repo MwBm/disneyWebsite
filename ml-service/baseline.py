@@ -1,61 +1,57 @@
 """Seasonal-naive baseline: the yardstick every model change must beat.
 
 For a target (park, ride, date, hour) the baseline is the median open wait at
-the same weekday and hour over the BASELINE_WEEKS weeks before the issue date. When a ride has no such history it falls back
-to the median at that hour over the last BASELINE_FALLBACK_DAYS days, then to
-the ride's mean open wait. It reads only days strictly before the issue date,
-which is no more than the nightly model knows.
+the same weekday and hour over the BASELINE_WEEKS weeks before the issue date.
+When a ride has no such history it falls back to the median at that hour over
+the last BASELINE_FALLBACK_DAYS days, then to the ride's mean open wait over
+the last BASELINE_LOOKBACK_DAYS days. It reads only days strictly before the
+issue date, which is no more than the nightly model knows.
 
-Inputs come from the HourlyWait view, the same definition of an hourly wait
-that forecast evaluation scores against.
+The rule itself is features.seasonal_naive_values, shared with the model's
+seasonal_naive feature so the two can never drift apart. Inputs come from the
+HourlyWait view, the same definition of an hourly wait that forecast
+evaluation scores against.
 """
 
 from datetime import date, datetime, timedelta
-from statistics import median
-from typing import NamedTuple
 
 import numpy as np
 
-from common import PARK_TZ, as_utc, forecast_date
+from common import PARK_TZ, RideDaySummary, as_utc, ride_day_summaries
+from features import (
+    BASELINE_FALLBACK_DAYS,
+    BASELINE_LOOKBACK_DAYS,
+    BASELINE_WEEKS,
+    HourlyWait,
+    HourlyWaits,
+    WaitGrid,
+    fetch_hourly_waits,
+    issue_rows,
+    seasonal_naive_values,
+)
+
+__all__ = [
+    "BASELINE_FALLBACK_DAYS", "BASELINE_FEATURE_VERSION", "BASELINE_LOOKBACK_DAYS", "BASELINE_VERSION",
+    "BASELINE_WEEKS", "HourlyWait", "HourlyWaits", "baseline_ride_day_rows", "baseline_slot_predictions",
+    "fetch_hourly_waits", "issue_date_of", "seasonal_naive",
+]
 
 BASELINE_VERSION = "seasonal-naive-v1"
 BASELINE_FEATURE_VERSION = "hourly-wait-v1"
-BASELINE_WEEKS = 4
-BASELINE_FALLBACK_DAYS = 14
-# Furthest back any rule reads for a 28-day horizon: 4 same-weekday weeks
-# beyond the target's own week, plus slack for the ride-mean fallback.
-BASELINE_LOOKBACK_DAYS = 35
-
-
-class HourlyWait(NamedTuple):
-    avg_wait: float     # mean of open samples in the park hour
-    open_samples: int   # how many open samples that mean covers
-
-
-# (park_id, ride_id, park date, park hour) -> HourlyWait; closed hours are absent.
-HourlyWaits = dict[tuple[int, int, date, int], HourlyWait]
-
-HOURLY_WAITS_SQL = """
-    SELECT "parkId", "rideId", "parkDate", hour, "avgWait", "openSampleCount"
-    FROM "HourlyWait"
-    WHERE "parkDate" >= %s AND "parkDate" < %s
-      AND "avgWait" IS NOT NULL
-"""
-
-
-def fetch_hourly_waits(conn, start: date, end: date) -> HourlyWaits:
-    """Open hourly waits for park dates in [start, end)."""
-    with conn.cursor() as cur:
-        cur.execute(HOURLY_WAITS_SQL, (start, end))
-        return {
-            (park_id, ride_id, park_date, hour): HourlyWait(float(avg), int(n))
-            for park_id, ride_id, park_date, hour, avg, n in cur.fetchall()
-        }
 
 
 def issue_date_of(issued_at: datetime) -> date:
     """The park date a forecast issued at `issued_at` belongs to."""
     return as_utc(issued_at).astimezone(PARK_TZ).date()
+
+
+def _baseline_grid(waits: HourlyWaits, ride_keys, issue_date: date) -> WaitGrid:
+    """Only the days the rule may read: the BASELINE_LOOKBACK_DAYS before the issue date."""
+    return WaitGrid.from_waits(
+        waits, ride_keys,
+        first_day=issue_date - timedelta(days=BASELINE_LOOKBACK_DAYS),
+        last_day=issue_date - timedelta(days=1),
+    )
 
 
 def seasonal_naive(
@@ -67,38 +63,10 @@ def seasonal_naive(
     issue_date: date,
 ) -> float | None:
     """Baseline wait for one park hour, or None when the ride has no usable history."""
-
-    def known(key) -> HourlyWait | None:
-        return waits.get(key) if key[2] < issue_date else None
-
-    # Same weekday, within the BASELINE_WEEKS weeks before the issue date: at
-    # most BASELINE_WEEKS days, fewer when the horizon or missing data leaves
-    # fewer completed ones.
-    window_start = issue_date - timedelta(days=7 * BASELINE_WEEKS)
-    same_weekday: list[float] = []
-    day = target_date - timedelta(days=7)
-    while day >= window_start:
-        hit = known((park_id, ride_id, day, hour))
-        if hit is not None:
-            same_weekday.append(hit.avg_wait)
-        day -= timedelta(days=7)
-    if same_weekday:
-        return float(median(same_weekday))
-
-    same_hour = [
-        hit.avg_wait
-        for days_back in range(1, BASELINE_FALLBACK_DAYS + 1)
-        if (hit := known((park_id, ride_id, issue_date - timedelta(days=days_back), hour))) is not None
-    ]
-    if same_hour:
-        return float(median(same_hour))
-
-    ride_waits = [
-        wait.avg_wait
-        for (p, r, day, _), wait in waits.items()
-        if p == park_id and r == ride_id and day < issue_date
-    ]
-    return float(np.mean(ride_waits)) if ride_waits else None
+    grid = _baseline_grid(waits, [(park_id, ride_id)], issue_date)
+    rows = issue_rows([0], [grid.offset(target_date)], [hour], [grid.offset(issue_date)])
+    value = float(seasonal_naive_values(grid, rows)[0])
+    return None if np.isnan(value) else value
 
 
 def baseline_slot_predictions(
@@ -107,17 +75,35 @@ def baseline_slot_predictions(
     slots: list[datetime],
     issue_date: date,
 ) -> dict[tuple[int, int, datetime], float]:
-    """Baseline wait per (park, ride, slot); slots with no baseline are omitted."""
+    """Baseline wait per (park, ride, slot); slots with no baseline are omitted.
+
+    Both half-hour slots of an hour get that hour's value.
+    """
+    if not ride_keys or not slots:
+        return {}
+    grid = _baseline_grid(waits, ride_keys, issue_date)
+    local = [as_utc(slot).astimezone(PARK_TZ) for slot in slots]
+    hours = sorted({(t.date(), t.hour) for t in local})
+    keys = [key for key in ride_keys if key in grid.ride_index]
+    ride_idx = [grid.ride_index[key] for key in keys for _ in hours]
+    rows = issue_rows(
+        ride_idx,
+        [grid.offset(day) for _ in keys for day, _ in hours],
+        [hour for _ in keys for _, hour in hours],
+        [grid.offset(issue_date)] * len(ride_idx),
+    )
+    values = seasonal_naive_values(grid, rows)
+    by_hour = {
+        (key, day_hour): float(value)
+        for (key, day_hour), value in zip(((k, dh) for k in keys for dh in hours), values)
+        if not np.isnan(value)
+    }
     predictions: dict[tuple[int, int, datetime], float] = {}
-    cache: dict[tuple[int, int, date, int], float | None] = {}
-    for slot in slots:
-        local = as_utc(slot).astimezone(PARK_TZ)
-        for park_id, ride_id in ride_keys:
-            key = (park_id, ride_id, local.date(), local.hour)
-            if key not in cache:
-                cache[key] = seasonal_naive(waits, park_id, ride_id, local.date(), local.hour, issue_date)
-            if cache[key] is not None:
-                predictions[(park_id, ride_id, slot)] = cache[key]
+    for slot, t in zip(slots, local):
+        for key in keys:
+            value = by_hour.get((key, (t.date(), t.hour)))
+            if value is not None:
+                predictions[(key[0], key[1], slot)] = value
     return predictions
 
 
@@ -126,17 +112,6 @@ def baseline_ride_day_rows(
     ride_keys: list[tuple[int, int]],
     slots: list[datetime],
     issue_date: date,
-) -> list[tuple]:
-    """One (id, park, ride, target date, avg wait) row per ride and park day.
-
-    The daily figure is the mean over that day's slots, rounded as
-    build_serving_projection_rows rounds the model's, so issue_evaluations can
-    record both on the same terms.
-    """
-    by_day: dict[tuple[int, int, datetime], list[float]] = {}
-    for (park_id, ride_id, slot), value in baseline_slot_predictions(waits, ride_keys, slots, issue_date).items():
-        by_day.setdefault((park_id, ride_id, forecast_date(slot)), []).append(value)
-    return [
-        (None, park_id, ride_id, day, int(round(float(np.mean(values)))))
-        for (park_id, ride_id, day), values in sorted(by_day.items())
-    ]
+) -> list[RideDaySummary]:
+    """One summary per ride and park day, on the same terms as the model's (ride_day_summaries)."""
+    return ride_day_summaries(baseline_slot_predictions(waits, ride_keys, slots, issue_date))

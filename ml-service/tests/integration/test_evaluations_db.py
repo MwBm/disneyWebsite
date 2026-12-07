@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from common import RideDaySummary
 from pipeline import backfill_evaluations, create_model_run, forecast_date, issue_evaluations
 
 pytestmark = pytest.mark.integration
@@ -22,10 +23,10 @@ def _run(pg, now=None):
     return create_model_run(pg, now or datetime.now(timezone.utc), {}, 0)
 
 
-def _ride_row(park_id, ride_id, target_day: date, avg_wait):
-    """A serving-projection ride row; issue_evaluations reads park, ride, date and avgWait."""
+def _ride_row(park_id, ride_id, target_day: date, avg_wait, hourly=None):
+    """A ride-day summary as issue_evaluations records it."""
     target = datetime.combine(target_day, datetime.min.time(), tzinfo=timezone.utc)
-    return (str(uuid.uuid4()), park_id, ride_id, target, avg_wait, avg_wait, 0.5, "unused", datetime.now(timezone.utc))
+    return RideDaySummary(park_id, ride_id, target, avg_wait, tuple(hourly or [None] * 24))
 
 
 def _bucket(pg, park_id, ride_id, day, hour, avg, open_count, is_open=True):
@@ -38,12 +39,17 @@ def _bucket(pg, park_id, ride_id, day, hour, avg, open_count, is_open=True):
     )
 
 
-def _evaluation(pg, run_id, park_id, ride_id, target_day: date, predicted):
+def _evaluation(pg, run_id, park_id, ride_id, target_day: date, predicted, hourly=None):
     pg.execute(
-        'INSERT INTO "ForecastEvaluation" (id, "modelRunId", "parkId", "rideId", "targetDate", "horizonBucket", "predictedAvgWait") '
-        "VALUES (%s, %s, %s, %s, %s, '1_day', %s)",
-        (str(uuid.uuid4()), run_id, park_id, ride_id, datetime.combine(target_day, datetime.min.time()), predicted),
+        'INSERT INTO "ForecastEvaluation" (id, "modelRunId", "parkId", "rideId", "targetDate", "horizonBucket", '
+        '"predictedAvgWait", "predictedHourly") '
+        "VALUES (%s, %s, %s, %s, %s, '1_day', %s, %s)",
+        (str(uuid.uuid4()), run_id, park_id, ride_id, datetime.combine(target_day, datetime.min.time()), predicted, hourly),
     )
+
+
+def _open_hour_errors(pg):
+    return pg.execute('SELECT "maeHourlyOpen", "maeDailyOpen" FROM "ForecastEvaluation" ORDER BY "targetDate"').fetchall()
 
 
 def _evaluations(pg):
@@ -220,47 +226,118 @@ def test_every_run_evaluating_a_date_is_filled(pg, insert_raw):
     assert sorted((r[4], r[5], r[6]) for r in _evaluations(pg)) == [(20, 30, 10.0), (35, 30, 5.0)]
 
 
+def test_hourly_predictions_are_stored_with_nulls_for_hours_not_predicted(pg):
+    now = datetime(2026, 12, 6, 22, 17, tzinfo=PT)
+    hourly = [None] * 8 + [float(h) for h in range(8, 24)]
+    issue_evaluations(pg, _run(pg, now), [_ride_row(16, 1, date(2026, 12, 7), 30, hourly)], now)
+
+    [(stored,)] = pg.execute('SELECT "predictedHourly" FROM "ForecastEvaluation"').fetchall()
+    assert stored == hourly
+
+
 # ---------------------------------------------------------------------------
-# Backtest lag parity: the in-memory lookup must equal what production reads
+# Open-hour errors
 # ---------------------------------------------------------------------------
 
-def test_in_memory_lag_lookup_matches_the_database_lookup(pg, insert_raw):
-    import math
+def _at(day, hour, minute=0):
+    return datetime.combine(day, datetime.min.time(), PT) + timedelta(hours=hour, minutes=minute)
 
-    from pipeline import (
-        build_forecast_slots,
-        build_prediction_lag_features,
-        fetch_training_history,
-        lag_features_for_slots,
-        serving_lag_lookup_from_history,
-    )
 
-    now = datetime.now(timezone.utc)
-    today = now.astimezone(PT).date()
+def test_open_hour_errors_score_only_open_hours_with_a_prediction(pg, insert_raw):
+    day = _today_pt() - timedelta(days=3)
+    hourly = [None] * 24
+    hourly[10], hourly[11], hourly[12] = 30.0, 10.0, 99.0
+    _evaluation(pg, _run(pg), 16, 1, day, 40, hourly)
+    insert_raw(16, 1, _at(day, 10), 20)             # hour 10: one open sample, 20
+    insert_raw(16, 1, _at(day, 11), 30)             # hour 11: 30 and 50, mean 40, two samples
+    insert_raw(16, 1, _at(day, 11, 30), 50)
+    insert_raw(16, 1, _at(day, 12), 0, is_open=False)  # hour 12 closed: never scored
+    insert_raw(16, 1, _at(day, 13), 70)             # hour 13 open but not predicted
+
+    assert backfill_evaluations(pg) == 1
+    [(hourly_mae, daily_mae)] = _open_hour_errors(pg)
+    assert hourly_mae == pytest.approx((10 + 30) / 2)
+    # Weighted by open samples: predictions (30*1 + 10*2)/3 vs actuals (20*1 + 40*2)/3.
+    assert daily_mae == pytest.approx(abs((30 + 20) / 3 - (20 + 80) / 3))
+    # The all-slot actual still counts every open hour, hour 13 included.
+    assert _evaluations(pg)[0][5] == round((20 + 30 + 50 + 70) / 4)
+
+
+def test_open_hour_errors_read_archived_hours_too(pg):
+    day = _today_pt() - timedelta(days=45)
+    hourly = [None] * 24
+    hourly[10] = 25.0
+    _evaluation(pg, _run(pg), 16, 1, day, 25, hourly)
+    _bucket(pg, 16, 1, day, 10, 20.0, 2)
+
+    backfill_evaluations(pg)
+
+    assert _open_hour_errors(pg) == [(5.0, 5.0)]
+
+
+def test_rows_without_hourly_predictions_keep_null_open_hour_errors(pg, insert_raw):
+    day = _today_pt() - timedelta(days=3)
+    _evaluation(pg, _run(pg), 16, 1, day, 25)
+    insert_raw(16, 1, _at(day, 10), 20)
+
+    assert backfill_evaluations(pg) == 1
+    assert _evaluations(pg)[0][5:] == (20, 5.0)
+    assert _open_hour_errors(pg) == [(None, None)]
+
+
+def test_predictions_only_for_closed_hours_give_null_open_hour_errors(pg, insert_raw):
+    day = _today_pt() - timedelta(days=3)
+    hourly = [None] * 24
+    hourly[22] = 15.0
+    _evaluation(pg, _run(pg), 16, 1, day, 25, hourly)
+    insert_raw(16, 1, _at(day, 10), 20)
+
+    backfill_evaluations(pg)
+
+    assert _open_hour_errors(pg) == [(None, None)]
+
+
+# ---------------------------------------------------------------------------
+# DB parity: features from Postgres equal features from the same hours in memory
+# ---------------------------------------------------------------------------
+
+def test_features_from_the_hourly_wait_view_equal_features_from_the_same_hours_in_memory(pg, insert_raw):
+    import numpy as np
+
+    from features import HourlyWait, WaitGrid, feature_matrix, fetch_hourly_waits, serving_rows
+
+    today = _today_pt()
     keys = [(16, 1), (17, 2)]
+    expected = {}
     for park_id, ride_id in keys:
-        # Raw rows for the last 14 days, a closed half-hour in some hours.
+        # Raw rows for the last 14 days; at 18:00 the second half-hour is closed.
         for d in range(1, 15):
+            day = today - timedelta(days=d)
             for hour in (9, 12, 18, 23):
-                start = datetime.combine(today - timedelta(days=d), datetime.min.time(), PT) + timedelta(hours=hour)
-                insert_raw(park_id, ride_id, start, 10 + d + hour)
-                insert_raw(park_id, ride_id, start + timedelta(minutes=30), 0 if hour == 18 else 5 + d, is_open=hour != 18)
-        # Archived buckets further back, integer averages so rounding cannot differ.
-        for d in range(15, 30):
+                first, second = 10 + d + hour, (0 if hour == 18 else 5 + d)
+                insert_raw(park_id, ride_id, _at(day, hour), first)
+                insert_raw(park_id, ride_id, _at(day, hour, 30), second, is_open=hour != 18)
+                expected[(park_id, ride_id, day, hour)] = (
+                    HourlyWait(float(first), 1) if hour == 18 else HourlyWait((first + second) / 2, 2)
+                )
+        # Archived hours further back; a closed bucket is not an hour of data.
+        for d in range(15, 40):
+            day = today - timedelta(days=d)
             for hour in (9, 12, 18):
-                _bucket(pg, park_id, ride_id, today - timedelta(days=d), hour, float(20 + d), 2, is_open=True)
-            _bucket(pg, park_id, ride_id, today - timedelta(days=d), 23, 0.0, 0, is_open=False)
+                _bucket(pg, park_id, ride_id, day, hour, float(20 + d), 2)
+                expected[(park_id, ride_id, day, hour)] = HourlyWait(float(20 + d), 2)
+            _bucket(pg, park_id, ride_id, day, 23, 0.0, 0, is_open=False)
 
-    slots = build_forecast_slots(now, days=15)
-    from_db = build_prediction_lag_features(pg, keys, slots)
-    in_memory = lag_features_for_slots(serving_lag_lookup_from_history(fetch_training_history(pg), now), keys, slots)
+    from_db = fetch_hourly_waits(pg)
+    assert from_db == expected
 
-    assert from_db.keys() == in_memory.keys()
-    assert any(not math.isnan(f.lag_14d_wait) for f in from_db.values()), "fixture must exercise real lags"
-    for key, expected in from_db.items():
-        for field, value in expected.model_dump().items():
-            actual = getattr(in_memory[key], field)
-            if math.isnan(value):
-                assert math.isnan(actual), (key, field)
-            else:
-                assert actual == pytest.approx(value), (key, field)
+    targets = [(today + timedelta(days=h), hour) for h in (0, 1, 7, 14, 28) for hour in (9, 12, 18, 23)]
+    matrices = []
+    for waits in (from_db, expected):
+        grid = WaitGrid.from_waits(waits, keys, first_day=today - timedelta(days=60), last_day=today - timedelta(days=1))
+        rows, _ = serving_rows(grid, keys, targets, today)
+        matrices.append(feature_matrix(grid, rows, lambda *a: None))
+    np.testing.assert_array_equal(*matrices)
+    from features import FEATURE_NAMES
+    for name in ("same_weekday_1", "same_weekday_2", "recent_mean_7d", "recent_std_7d", "seasonal_naive"):
+        assert not np.isnan(matrices[0][:, FEATURE_NAMES.index(name)]).all(), f"fixture must exercise {name}"

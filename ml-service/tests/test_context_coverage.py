@@ -10,20 +10,18 @@ import logging
 from datetime import date, datetime, timedelta, timezone
 
 import pipeline
+from factories import HOURLY_KEY, hourly_rows
 
 NOW = datetime(2026, 12, 7, 6, 17, tzinfo=timezone.utc)  # 22:17 PST, Dec 6
 ISSUE = date(2026, 12, 6)
-RAW_KEY = 'SELECT "parkId", "rideId", "waitTime", "isOpen", "windowedAt" FROM "WaitTimeRecord"'
 NAMES_KEY = 'SELECT DISTINCT ON ("parkId", "rideId")'
 CONTEXTS_KEY = 'FROM "DateContext"'
 OBSERVATIONS_KEY = 'FROM "WeatherObservation"'
 
 
-def _raw_rows(ride_id, n_days, park_id=16):
-    return [
-        (park_id, ride_id, 20, True, (NOW - timedelta(days=1 + i)).replace(tzinfo=None))
-        for i in range(n_days)
-    ]
+def _hourly_rows(ride_id, n_days, park_id=16):
+    """Open hours on the n_days park days before the issue date."""
+    return hourly_rows(ride_id, [ISSUE - timedelta(days=1 + i) for i in range(n_days)], range(9, 21), 20.0, park_id=park_id)
 
 
 def _context_rows(days, park_id=16, *, weather=True):
@@ -35,7 +33,7 @@ def _context_rows(days, park_id=16, *, weather=True):
 
 def _run(fake_db, contexts, observations=()):
     fake_db.results[NAMES_KEY] = [(16, 1, "Ride 1", "Land")]
-    fake_db.results[RAW_KEY] = _raw_rows(1, 12)
+    fake_db.results[HOURLY_KEY] = _hourly_rows(1, 12)
     fake_db.results[CONTEXTS_KEY] = contexts
     fake_db.results[OBSERVATIONS_KEY] = list(observations)
     conn = fake_db.connect("x")
@@ -86,11 +84,11 @@ def test_missing_weather_alone_warns_about_weather(fake_db, caplog):
 
 
 def test_training_coverage_counts_observed_weather_not_stored_forecasts(fake_db):
-    trained_days = [(NOW - timedelta(days=1 + i)).astimezone(pipeline.PARK_TZ).date() for i in range(12)]
+    trained_days = [ISSUE - timedelta(days=1 + i) for i in range(12)]
     observed = [(d, 60.0, 45.0, 0.0) for d in trained_days[:6]]
     conn = _run(fake_db, _context_rows(trained_days + _week()), observed)
 
     training = _coverage(conn)["training"]
-    assert training["n"] == 12
+    assert training["n"] == 12  # one per (park, day) with training hours
     assert training["tier"] == 1.0
     assert training["weather"] == 0.5

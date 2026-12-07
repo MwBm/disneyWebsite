@@ -11,6 +11,7 @@ import time
 import uuid
 from collections.abc import Callable
 from datetime import datetime, timezone
+from typing import NamedTuple, Optional
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -120,6 +121,33 @@ def park_date_key(dt: datetime) -> str:
 
 def park_hour(dt: datetime) -> int:
     return as_utc(dt).astimezone(PARK_TZ).hour
+
+
+class RideDaySummary(NamedTuple):
+    """One ride's forecast for one park day, as ForecastEvaluation records it."""
+    park_id: int
+    ride_id: int
+    target_date: datetime                 # forecast_date key: UTC midnight of the park date
+    avg_wait: int                         # Python's round of the mean over every predicted slot
+    hourly: tuple[Optional[float], ...]   # 24 park hours: mean of that hour's slots, None if none predicted
+
+
+def ride_day_summaries(slot_values: dict[tuple[int, int, datetime], float]) -> list[RideDaySummary]:
+    """(park, ride, slot) -> value, folded into one summary per ride and park day, sorted.
+
+    The model's and the baseline's evaluations both come from here, so they are
+    recorded on exactly the same terms.
+    """
+    days: dict[tuple[int, int, datetime], dict[int, list[float]]] = {}
+    for (park_id, ride_id, slot), value in slot_values.items():
+        hours = days.setdefault((park_id, ride_id, forecast_date(slot)), {})
+        hours.setdefault(park_hour(slot), []).append(float(value))
+    summaries = []
+    for (park_id, ride_id, day), hours in sorted(days.items()):
+        every_slot = [v for values in hours.values() for v in values]
+        hourly = tuple(sum(hours[h]) / len(hours[h]) if h in hours else None for h in range(24))
+        summaries.append(RideDaySummary(park_id, ride_id, day, int(round(sum(every_slot) / len(every_slot))), hourly))
+    return summaries
 
 
 def require_known_job(job: str) -> None:

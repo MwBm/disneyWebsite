@@ -130,8 +130,9 @@ def _seed_training_data(pg, now):
         )
         today = now.astimezone(PT).date()
         cur.executemany(
-            'INSERT INTO "HourlyWaitSummary" (id, "rideId", "rideName", "landName", date, hour, "avgWait", "peakWait", "sampleCount", "isOpen") '
-            "VALUES (%s, 1, 'Ride 1', 'Land', %s, %s, %s, %s, 2, true)",
+            'INSERT INTO "HourlyWaitSummary" (id, "rideId", "rideName", "landName", date, hour, "avgWait", "peakWait", '
+            '"sampleCount", "observedSampleCount", "openSampleCount", "isOpen") '
+            "VALUES (%s, 1, 'Ride 1', 'Land', %s, %s, %s, %s, 2, 2, 2, true)",
             [(str(uuid.uuid4()), datetime.combine(today - timedelta(days=d), datetime.min.time()), h, 30.0 + h, 40 + h)
              for d in range(31, 60) for h in range(8, 23)],
         )
@@ -359,19 +360,19 @@ def test_archive_deletes_forecasts_older_than_the_retention_window(pg):
 
 def test_training_history_includes_raw_rows_older_than_the_retention_window(pg):
     """A late archive must not open a gap in training data."""
-    from pipeline import fetch_training_history
+    from pipeline import load_hourly_history
 
     now = datetime.now(timezone.utc)
     _insert_raw(pg, 1, now - timedelta(days=45), 30)   # unarchived, older than 30 days
     _insert_raw(pg, 1, now - timedelta(days=2), 40)
 
-    history = fetch_training_history(pg)
+    waits, _ = load_hourly_history(pg)
 
-    assert sorted(r.wait_time for r in history) == [30, 40]
+    assert sorted(w.avg_wait for w in waits.values()) == [30, 40]
 
 
 def test_training_history_uses_the_most_recent_name_across_both_tables(pg):
-    from pipeline import fetch_training_history
+    from pipeline import load_hourly_history
 
     pg.execute(
         'INSERT INTO "HourlyWaitSummary" (id, "rideId", "rideName", "landName", date, hour, "avgWait", "peakWait", "sampleCount", "isOpen") '
@@ -380,10 +381,10 @@ def test_training_history_uses_the_most_recent_name_across_both_tables(pg):
     _insert_raw(pg, 312, datetime.now(timezone.utc) - timedelta(days=1), 55)
     pg.execute('UPDATE "WaitTimeRecord" SET "rideName" = %s', ("Soarin' Around the World",))
 
-    history = fetch_training_history(pg)
+    waits, names = load_hourly_history(pg)
 
-    assert {r.ride_name for r in history} == {"Soarin' Around the World"}
-    assert len(history) == 2
+    assert names == {(16, 312): ("Soarin' Around the World", "Land")}  # the newest sighting, raw
+    assert len(waits) == 1  # the archived hour has no open sample, so it is not an hour of data
 
 
 def test_generate_forecasts_refuses_to_run_after_other_statements_in_its_transaction(pg):
@@ -448,9 +449,10 @@ def test_train_stores_observed_weather_and_trains_on_it(pg, open_meteo):
         'SELECT metrics FROM "ModelRun" WHERE version = %s', (pipeline.MODEL_VERSION,)
     ).fetchone()
     coverage = metrics["contextCoverage"]
-    # History: ride 1 has 29 raw days and 29 archived days, ride 2 has 2 raw days, 15 hours each (900 rows).
-    # Observed weather covers ride 1 on both seeded days and ride 2 on yesterday only: 45 rows.
-    assert coverage["training"]["weather"] == pytest.approx(45 / 900, abs=1e-4)
+    # Training coverage counts (park, day)s with training hours: 29 raw days and 29
+    # archived days in park 16. Observed weather covers 2 of them.
+    assert coverage["training"]["n"] == 58
+    assert coverage["training"]["weather"] == pytest.approx(2 / 58, abs=1e-4)
     assert coverage["training"]["tier"] == 1.0
     assert coverage["serving"]["tier"] == 1.0 and coverage["serving"]["weather"] == 1.0
 

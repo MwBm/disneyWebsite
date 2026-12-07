@@ -5,8 +5,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from pipeline import attach_training_contexts
-from schemas import DateContext, RideHistory
+from pipeline import as_of_context_for, fetch_day_contexts
+from schemas import DateContext
 from weather import ARCHIVE_SOURCE, Weather, fetch_weather_observations, upsert_weather_observations
 
 pytestmark = pytest.mark.integration
@@ -45,20 +45,20 @@ def test_the_range_is_inclusive_at_both_ends(pg):
     assert sorted(fetch_weather_observations(pg, days[1], days[2])) == days[1:3]
 
 
-def _record(at: datetime, park_id=16):
-    return RideHistory(ride_id=1, park_id=park_id, ride_name="R", land_name="L", wait_time=30, is_open=True, recorded_at=at)
-
-
-def test_training_contexts_join_the_pacific_date_of_each_record(pg):
+def test_training_contexts_join_stored_tier_with_observed_weather_by_park_date(pg):
     upsert_weather_observations(pg, {date(2026, 12, 1): Weather(61.7, 44.0, 0.0)}, NOW)
     pg.execute(
         'INSERT INTO "DateContext" (id, date, "parkId", tier, "specialEvent", "tempHigh", "tempLow", "precipMm") '
         "VALUES ('c1', '2026-12-01', 17, 4, 'Jollywood Nights', 99, 98, 50)"
     )
-    evening = datetime(2026, 12, 1, 22, 30, tzinfo=PT)  # 06:30 UTC on Dec 2
-    history = [_record(evening, park_id=17), _record(evening, park_id=16), _record(datetime(2026, 12, 2, 12, tzinfo=PT))]
+    stored = fetch_day_contexts(pg, {16, 17}, [date(2026, 12, 1), date(2026, 12, 2)])
+    observed = fetch_weather_observations(pg, date(2026, 12, 1), date(2026, 12, 2))
+    context_for = as_of_context_for(stored, observed)
 
-    dca, disneyland, next_day = (r.context for r in attach_training_contexts(pg, history))
+    # A training row issued on its own day (horizon 0).
+    dca = context_for(17, date(2026, 12, 1), date(2026, 12, 1))
+    disneyland = context_for(16, date(2026, 12, 1), date(2026, 12, 1))
+    next_day = context_for(16, date(2026, 12, 2), date(2026, 12, 2))
 
     assert dca == DateContext(tier=4, has_special_event=True, temp_high=61.7, temp_low=44.0, precip_mm=0.0)
     # Same date, other park: no stored row, so tier and event are unknown, the shared weather is not.

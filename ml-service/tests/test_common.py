@@ -319,3 +319,44 @@ def test_forecast_retention_covers_the_raw_rows_it_is_compared_with():
 
 def test_archive_grace_exceeds_the_weekly_schedule():
     assert common.ARCHIVE_GRACE_DAYS > 7
+
+
+# ---------------------------------------------------------------------------
+# ride_day_summaries
+# ---------------------------------------------------------------------------
+
+def _summary_slot(day, hour, minute=0):
+    from datetime import datetime as dt
+    return dt(2026, 12, day, hour, minute, tzinfo=common.PARK_TZ).astimezone(timezone.utc)
+
+
+def test_ride_day_summaries_fold_slots_into_hours_and_days():
+    values = {
+        (16, 1, _summary_slot(7, 9)): 10, (16, 1, _summary_slot(7, 9, 30)): 20,
+        (16, 1, _summary_slot(7, 10)): 60,
+        (16, 1, _summary_slot(8, 9)): 5,
+        (17, 1, _summary_slot(7, 9)): 7,
+    }
+    summaries = common.ride_day_summaries(values)
+
+    assert [(s.park_id, s.ride_id, s.target_date.day) for s in summaries] == [(16, 1, 7), (16, 1, 8), (17, 1, 7)]
+    first = summaries[0]
+    assert first.avg_wait == 30  # mean of every slot: (10 + 20 + 60) / 3
+    assert first.hourly[9] == 15 and first.hourly[10] == 60
+    assert len(first.hourly) == 24 and sum(h is not None for h in first.hourly) == 2
+    assert first.target_date == datetime(2026, 12, 7, tzinfo=timezone.utc)
+
+
+def test_ride_day_summaries_round_the_daily_mean_like_python():
+    values = {(16, 1, _summary_slot(7, 9)): 30, (16, 1, _summary_slot(7, 10)): 31}
+    assert common.ride_day_summaries(values)[0].avg_wait == round(30.5)
+
+
+def test_ride_day_summaries_of_nothing_are_empty():
+    assert common.ride_day_summaries({}) == []
+
+
+def test_ride_day_summaries_key_late_evening_slots_to_their_pacific_day():
+    late = _summary_slot(7, 23, 30)  # 07:30 UTC on Dec 8
+    [summary] = common.ride_day_summaries({(16, 1, late): 12})
+    assert summary.target_date.day == 7 and summary.hourly[23] == 12
