@@ -28,15 +28,6 @@ def _ride_row(park_id, ride_id, target_day: date, avg_wait):
     return (str(uuid.uuid4()), park_id, ride_id, target, avg_wait, avg_wait, 0.5, "unused", datetime.now(timezone.utc))
 
 
-def _raw(pg, park_id, ride_id, at, wait, is_open=True):
-    naive = at.astimezone(timezone.utc).replace(tzinfo=None)
-    pg.execute(
-        'INSERT INTO "WaitTimeRecord" (id, "parkId", "rideId", "rideName", "landName", "waitTime", "isOpen", "windowedAt", "recordedAt") '
-        "VALUES (%s, %s, %s, %s, 'Land', %s, %s, %s, %s)",
-        (str(uuid.uuid4()), park_id, ride_id, f"Ride {ride_id}", wait, is_open, naive, naive),
-    )
-
-
 def _bucket(pg, park_id, ride_id, day, hour, avg, open_count, is_open=True):
     pg.execute(
         'INSERT INTO "HourlyWaitSummary" (id, "parkId", "rideId", "rideName", "landName", date, hour, "avgWait", '
@@ -122,33 +113,33 @@ def test_no_selected_horizon_writes_nothing(pg):
 # backfill_evaluations
 # ---------------------------------------------------------------------------
 
-def test_actual_is_the_mean_of_open_samples_only(pg):
+def test_actual_is_the_mean_of_open_samples_only(pg, insert_raw):
     day = _today_pt() - timedelta(days=3)
     run_id = _run(pg)
     _evaluation(pg, run_id, 16, 1, day, 25)
-    _raw(pg, 16, 1, datetime.combine(day, datetime.min.time(), PT) + timedelta(hours=10), 20)
-    _raw(pg, 16, 1, datetime.combine(day, datetime.min.time(), PT) + timedelta(hours=10, minutes=30), 0, is_open=False)
-    _raw(pg, 16, 1, datetime.combine(day, datetime.min.time(), PT) + timedelta(hours=15), 40)
+    insert_raw(16, 1, datetime.combine(day, datetime.min.time(), PT) + timedelta(hours=10), 20)
+    insert_raw(16, 1, datetime.combine(day, datetime.min.time(), PT) + timedelta(hours=10, minutes=30), 0, is_open=False)
+    insert_raw(16, 1, datetime.combine(day, datetime.min.time(), PT) + timedelta(hours=15), 40)
 
     assert backfill_evaluations(pg) == 1
     assert _evaluations(pg)[0][5:] == (30, 5.0)
 
 
-def test_a_ride_closed_all_day_keeps_a_null_actual(pg):
+def test_a_ride_closed_all_day_keeps_a_null_actual(pg, insert_raw):
     day = _today_pt() - timedelta(days=3)
     run_id = _run(pg)
     _evaluation(pg, run_id, 16, 1, day, 25)
-    _raw(pg, 16, 1, datetime.combine(day, datetime.min.time(), PT) + timedelta(hours=10), 0, is_open=False)
+    insert_raw(16, 1, datetime.combine(day, datetime.min.time(), PT) + timedelta(hours=10), 0, is_open=False)
 
     assert backfill_evaluations(pg) == 0
     assert _evaluations(pg)[0][5:] == (None, None)
 
 
-def test_todays_target_is_not_backfilled_yet(pg):
+def test_todays_target_is_not_backfilled_yet(pg, insert_raw):
     day = _today_pt()
     run_id = _run(pg)
     _evaluation(pg, run_id, 16, 1, day, 25)
-    _raw(pg, 16, 1, datetime.now(timezone.utc) - timedelta(minutes=1), 40)
+    insert_raw(16, 1, datetime.now(timezone.utc) - timedelta(minutes=1), 40)
 
     assert backfill_evaluations(pg) == 0
 
@@ -168,62 +159,62 @@ def test_a_target_older_than_raw_retention_fills_from_the_archive(pg):
     assert _evaluations(pg)[0][5:] == (30, 5.0)
 
 
-def test_a_day_split_across_raw_and_archive_uses_both(pg):
+def test_a_day_split_across_raw_and_archive_uses_both(pg, insert_raw):
     day = _today_pt() - timedelta(days=3)
     run_id = _run(pg)
     _evaluation(pg, run_id, 16, 1, day, 30)
     _bucket(pg, 16, 1, day, 9, 10.0, 2)
-    _raw(pg, 16, 1, datetime.combine(day, datetime.min.time(), PT) + timedelta(hours=10), 40)
+    insert_raw(16, 1, datetime.combine(day, datetime.min.time(), PT) + timedelta(hours=10), 40)
 
     backfill_evaluations(pg)
 
     assert _evaluations(pg)[0][5] == 20  # (10*2 + 40) / 3
 
 
-def test_a_fall_back_day_counts_both_one_oclock_hours(pg):
+def test_a_fall_back_day_counts_both_one_oclock_hours(pg, insert_raw):
     day = date(2026, 11, 1)
     run_id = _run(pg)
     _evaluation(pg, run_id, 16, 1, day, 30)
-    _raw(pg, 16, 1, datetime(2026, 11, 1, 1, 0, tzinfo=PT, fold=0), 10)
-    _raw(pg, 16, 1, datetime(2026, 11, 1, 1, 0, tzinfo=PT, fold=1), 20)
-    _raw(pg, 16, 1, datetime(2026, 11, 1, 23, 30, tzinfo=PT), 60)
-    _raw(pg, 16, 1, datetime(2026, 11, 2, 0, 0, tzinfo=PT), 999)  # next park day
+    insert_raw(16, 1, datetime(2026, 11, 1, 1, 0, tzinfo=PT, fold=0), 10)
+    insert_raw(16, 1, datetime(2026, 11, 1, 1, 0, tzinfo=PT, fold=1), 20)
+    insert_raw(16, 1, datetime(2026, 11, 1, 23, 30, tzinfo=PT), 60)
+    insert_raw(16, 1, datetime(2026, 11, 2, 0, 0, tzinfo=PT), 999)  # next park day
 
     backfill_evaluations(pg)
 
     assert _evaluations(pg)[0][5] == 30
 
 
-def test_the_same_ride_id_in_two_parks_gets_its_own_actual(pg):
+def test_the_same_ride_id_in_two_parks_gets_its_own_actual(pg, insert_raw):
     day = _today_pt() - timedelta(days=3)
     run_id = _run(pg)
     _evaluation(pg, run_id, 16, 5, day, 30)
     _evaluation(pg, run_id, 17, 5, day, 30)
-    _raw(pg, 16, 5, datetime.combine(day, datetime.min.time(), PT) + timedelta(hours=10), 10)
-    _raw(pg, 17, 5, datetime.combine(day, datetime.min.time(), PT) + timedelta(hours=10, minutes=30), 50)
+    insert_raw(16, 5, datetime.combine(day, datetime.min.time(), PT) + timedelta(hours=10), 10)
+    insert_raw(17, 5, datetime.combine(day, datetime.min.time(), PT) + timedelta(hours=10, minutes=30), 50)
 
     backfill_evaluations(pg)
 
     assert [(r[0], r[5]) for r in _evaluations(pg)] == [(16, 10), (17, 50)]
 
 
-def test_a_filled_actual_is_never_rewritten(pg):
+def test_a_filled_actual_is_never_rewritten(pg, insert_raw):
     day = _today_pt() - timedelta(days=3)
     run_id = _run(pg)
     _evaluation(pg, run_id, 16, 1, day, 30)
-    _raw(pg, 16, 1, datetime.combine(day, datetime.min.time(), PT) + timedelta(hours=10), 40)
+    insert_raw(16, 1, datetime.combine(day, datetime.min.time(), PT) + timedelta(hours=10), 40)
     backfill_evaluations(pg)
-    _raw(pg, 16, 1, datetime.combine(day, datetime.min.time(), PT) + timedelta(hours=11), 100)
+    insert_raw(16, 1, datetime.combine(day, datetime.min.time(), PT) + timedelta(hours=11), 100)
 
     assert backfill_evaluations(pg) == 0
     assert _evaluations(pg)[0][5] == 40
 
 
-def test_every_run_evaluating_a_date_is_filled(pg):
+def test_every_run_evaluating_a_date_is_filled(pg, insert_raw):
     day = _today_pt() - timedelta(days=3)
     for predicted in (20, 35):
         _evaluation(pg, _run(pg), 16, 1, day, predicted)
-    _raw(pg, 16, 1, datetime.combine(day, datetime.min.time(), PT) + timedelta(hours=10), 30)
+    insert_raw(16, 1, datetime.combine(day, datetime.min.time(), PT) + timedelta(hours=10), 30)
 
     assert backfill_evaluations(pg) == 2
     assert sorted((r[4], r[5], r[6]) for r in _evaluations(pg)) == [(20, 30, 10.0), (35, 30, 5.0)]
@@ -233,7 +224,7 @@ def test_every_run_evaluating_a_date_is_filled(pg):
 # Backtest lag parity: the in-memory lookup must equal what production reads
 # ---------------------------------------------------------------------------
 
-def test_in_memory_lag_lookup_matches_the_database_lookup(pg):
+def test_in_memory_lag_lookup_matches_the_database_lookup(pg, insert_raw):
     import math
 
     from pipeline import (
@@ -252,8 +243,8 @@ def test_in_memory_lag_lookup_matches_the_database_lookup(pg):
         for d in range(1, 15):
             for hour in (9, 12, 18, 23):
                 start = datetime.combine(today - timedelta(days=d), datetime.min.time(), PT) + timedelta(hours=hour)
-                _raw(pg, park_id, ride_id, start, 10 + d + hour)
-                _raw(pg, park_id, ride_id, start + timedelta(minutes=30), 0 if hour == 18 else 5 + d, is_open=hour != 18)
+                insert_raw(park_id, ride_id, start, 10 + d + hour)
+                insert_raw(park_id, ride_id, start + timedelta(minutes=30), 0 if hour == 18 else 5 + d, is_open=hour != 18)
         # Archived buckets further back, integer averages so rounding cannot differ.
         for d in range(15, 30):
             for hour in (9, 12, 18):

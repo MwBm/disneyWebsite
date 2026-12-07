@@ -230,3 +230,135 @@ def test_nightly_origins_reject_an_empty_range_and_a_bad_step():
     assert bt.nightly_origins(date(2026, 11, 7), date(2026, 11, 1), every_days=1) == []
     with pytest.raises(ValueError):
         bt.nightly_origins(date(2026, 11, 1), date(2026, 11, 7), every_days=0)
+
+
+def test_a_morning_origin_replays_most_of_the_issue_day_at_horizon_zero():
+    """Real runs have started hours late, e.g. 06:30 PST, before the 08:00 slot."""
+    history = compute_lag_features(_history(ISSUE - timedelta(days=1), 30))
+    morning = _local(ISSUE, 6, 30)
+
+    points = bt.backtest(history, {}, _waits(history), [morning], [0])
+
+    slots = sorted({p.slot for p in points})
+    assert slots[0] == _local(ISSUE, 8) and slots[-1] == _local(ISSUE, 23, 30)
+    assert len(slots) == 32
+
+
+# ---------------------------------------------------------------------------
+# production comparison
+# ---------------------------------------------------------------------------
+
+RUN = datetime(2026, 11, 20, 14, 36, 5, 123000, tzinfo=timezone.utc)  # 06:36 PST: a late "nightly" run
+
+
+def _prod(predicted, actual=None, *, horizon=1, day=DAY, ride=1, park=16, origin=RUN):
+    return bt.ProductionEvaluation(origin, horizon, park, ride, day, predicted, actual)
+
+
+def test_stored_daily_mean_rounds_like_the_nightly_job():
+    assert bt.stored_daily_mean([30, 31]) == 30  # Python rounds half to even
+    assert bt.stored_daily_mean([31, 32]) == 32
+    assert bt.stored_daily_mean([10, 20, 31]) == 20
+
+
+def test_production_summary_counts_only_rows_with_an_actual():
+    rows = [_prod(30, 25), _prod(40, 50), _prod(99, None), _prod(20, 20, horizon=7)]
+
+    summary = bt.summarize_production(rows)
+
+    assert summary == {
+        1: {"mae": 7.5, "bias": -2.5, "n": 2},
+        7: {"mae": 0.0, "bias": 0.0, "n": 1},
+    }
+
+
+def test_production_summary_of_nothing_is_empty():
+    assert bt.summarize_production([_prod(30, None)]) == {}
+
+
+def test_fidelity_pairs_the_same_run_ride_and_day():
+    points = [
+        _point(_local(DAY, 10), 20, None, origin=RUN), _point(_local(DAY, 11), 31, None, origin=RUN),  # day 26 (25.5)
+        _point(_local(DAY, 10), 50, None, origin=RUN, ride=2),
+    ]
+    rows = [_prod(24), _prod(50, ride=2)]
+
+    fidelity = bt.prediction_fidelity(points, rows)
+
+    assert fidelity == {1: {"mae": 1.0, "bias": 1.0, "n": 2}}
+
+
+def test_fidelity_ignores_production_rows_of_other_runs_and_keys():
+    points = [_point(_local(DAY, 10), 20, None, origin=RUN)]
+    rows = [
+        _prod(10, origin=ORIGIN),  # the scheduled time, not the real run: nightly origins pair nothing
+        _prod(10, park=17),
+        _prod(10, day=DAY + timedelta(days=1)),
+        _prod(10, ride=3),
+    ]
+
+    assert bt.prediction_fidelity(points, rows) == {}
+
+
+def test_fidelity_matches_a_naive_utc_cutoff_and_takes_the_production_horizon():
+    """psycopg returns trainingCutoff naive; the horizon is the one production recorded."""
+    points = [_point(_local(DAY, 10), 20, None, origin=RUN, horizon=1)]
+    rows = [_prod(23, origin=RUN.replace(tzinfo=None), horizon=1)]
+
+    assert bt.prediction_fidelity(points, rows) == {1: {"mae": 3.0, "bias": -3.0, "n": 1}}
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def test_cli_defaults_to_daily_nightly_origins():
+    args = bt._parse_args(["--first-issue", "2026-11-01", "--last-issue", "2026-11-03"])
+
+    assert (args.origins, args.every) == ("nightly", 1)
+    assert bt.resolve_origins(None, args) == bt.nightly_origins(date(2026, 11, 1), date(2026, 11, 3), 1)
+
+
+def test_cli_rejects_every_with_production_origins(capsys):
+    with pytest.raises(SystemExit):
+        bt._parse_args(["--first-issue", "2026-11-01", "--last-issue", "2026-11-03",
+                        "--origins", "production", "--every", "2"])
+    assert "--every applies to --origins nightly only" in capsys.readouterr().err
+
+
+def test_cli_rejects_an_unknown_origin_source():
+    with pytest.raises(SystemExit):
+        bt._parse_args(["--first-issue", "2026-11-01", "--last-issue", "2026-11-03", "--origins", "hourly"])
+
+
+def test_run_rejects_an_unknown_origin_source():
+    with pytest.raises(ValueError, match="origin_source"):
+        bt.run(None, [ORIGIN], [1], "hourly")
+
+
+def _report(**overrides):
+    stats = {"mae": 5.0, "bias": -1.0, "n": 3}
+    report = {
+        "model_version": "v", "origin_source": "production", "origins": [RUN.isoformat()],
+        "issue_dates": ["2026-11-20"], "horizons": [0, 1], "points": 1,
+        "production": {1: stats}, "fidelity": {1: {"mae": 0.5, "bias": 0.25, "n": 3}},
+        "backtest": {m: {1: {"model": stats, "baseline": stats}} for m in ("daily_all_slots", "hourly_open")},
+    }
+    return {**report, **overrides}
+
+
+def test_report_names_the_origin_source_and_shows_fidelity():
+    text = bt.format_report(_report())
+
+    assert "1 origins: recorded production run times" in text
+    assert "replay vs prod" in text
+    [row_1] = [line for line in text.splitlines() if line.strip().startswith("1 |")]
+    assert " 0.50 (+0.25) n=3" in row_1
+
+
+def test_report_shows_a_dash_where_a_horizon_has_no_numbers():
+    text = bt.format_report(_report(origin_source="nightly", fidelity={}))
+
+    assert "scheduled 06:17 UTC runs" in text
+    [row_0] = [line for line in text.splitlines() if line.strip().startswith("0 |")]
+    assert set(row_0.replace("|", "").split()) == {"0", "—"}

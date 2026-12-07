@@ -105,7 +105,7 @@ Every test truncates the app tables, so both suites refuse any host but localhos
 
 ### ML integration (`ml-service/tests/integration/`)
 
-Marked `integration` and deselected by default (`pytest.ini`). They cover what mocks can't:
+Marked `integration` and deselected by default (`pytest.ini`). `conftest.py` provides `pg` (a truncated autocommit connection) and `insert_raw` (one raw `WaitTimeRecord`). They cover what mocks can't:
 - real SQL, transactions and rollback;
 - the `JobKind` enum cast;
 - archive bucketing across both DST transitions, merges, renames and the hour-aligned cutoff;
@@ -116,6 +116,7 @@ Marked `integration` and deselected by default (`pytest.ini`). They cover what m
 - views run with `security_invoker`, the Data API roles cannot read `HourlyWait`, and a grant on the view alone exposes nothing;
 - `issue_evaluations` and `backfill_evaluations` (`test_evaluations_db.py`): park-day horizons around UTC midnight and DST, in-place reissue, open-sample actuals across raw and archived hours with no retention cap, closed-all-day NULLs, per-park actuals, never rewriting a filled row;
 - the backtest's in-memory lag lookup equals the database lookup;
+- the backtest's production replay (`test_backtest_db.py`): runs picked by Pacific issue date and model version, the origin equal to the stored millisecond `trainingCutoff`, evaluation rows read back with park dates, horizons and NULL actuals, the full `--origins production` CLI pairing a prediction while writing nothing, and the snapshot transaction refusing writes;
 - migration backfills applied to pre-existing rows;
 - the Data API lockdown under Supabase-like grants;
 - a check that every table has RLS.
@@ -212,10 +213,15 @@ python -m pytest tests/test_model.py -v
   - per-horizon pooling.
 - `backtest`:
   - one point per ride per slot for the requested horizons;
-  - horizon 0 is only the slots after the issue time;
+  - horizon 0 is only the slots after the issue time, and a morning origin (a late real run) replays the whole day from 08:00;
   - adding future records changes nothing, and training sees only records before the origin;
   - a ride stale at the origin gets no points.
 - Origins match train.yml's cron.
+- Production comparison:
+  - `stored_daily_mean` rounds like the nightly job;
+  - the recorded summary counts only rows with an actual;
+  - `prediction_fidelity` pairs the same run, park, ride and park date, takes production's horizon, accepts a naive UTC cutoff, and pairs nothing for scheduled-time origins.
+- CLI: defaults to daily nightly origins, refuses `--every` with `--origins production` and unknown sources; the report names its origin source and shows `—` where a horizon has no numbers.
 
 ### `tests/test_train.py`
 - `train.main()` exits non-zero without `DATABASE_URL` / `DIRECT_URL`

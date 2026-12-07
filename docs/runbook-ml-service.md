@@ -207,9 +207,14 @@ GROUP BY 1, 2 ORDER BY 2, 1;
 cd ml-service
 export DATABASE_URL="<Supabase pooler URL>"   # read-only transaction; the transaction pooler (6543) works
 python backtest.py --first-issue 2026-10-23 --last-issue 2026-12-05 --every 1 --output /tmp/backtest.json
+python backtest.py --first-issue 2026-10-23 --last-issue 2026-12-05 --origins production   # validate the harness
 ```
 
-Each origin is the scheduled 06:17 UTC run for a Pacific issue date. Real runs start hours later (see above), so the `same_day` horizon here covers only the late-evening slots, while production's `same_day` covers most of the day. Compare horizons of 1 day and more with production, and use `hourly_open` for model decisions. For each origin, the backtest does what the nightly job would have done then:
+`--origins` picks the origins (the moments the job is replayed at):
+- `nightly` (default): the scheduled 06:17 UTC run for each Pacific issue date, every `--every` days. Use it to compare models, because every model gets the same origins. Real runs start hours later (see above), so its `same_day` horizon covers only the late-evening slots, while production's `same_day` covers most of the day.
+- `production`: each recorded run of the current `MODEL_VERSION` in the date range, at its `trainingCutoff`. Days with no run have no origin. Use it to check the harness: the report's `replay vs prod` column is the backtest's ride-day prediction minus the one production stored for the same run, ride and day, so it doesn't depend on how actuals are defined. `--every` is refused here.
+
+For each origin, the backtest does what the nightly job would have done then:
 1. Keep only history recorded before the origin.
 2. Apply the stale-ride rule, headliners and cross-ride features as of that moment.
 3. Train without CV (`train_ride_models(..., cross_validate=False)`, which gives the same final model).
@@ -225,13 +230,14 @@ Metrics, per horizon, as MAE, bias (predicted − actual) and n:
 | Metric | Definition | Use |
 |---|---|---|
 | `daily_all_slots` | Production's `ForecastEvaluation`: mean over every slot of the day (closed hours included) against the day's open-sample mean | Checks the harness against the recorded production numbers, which the CLI prints alongside |
+| replay vs prod | Backtest ride-day prediction minus production's stored `predictedAvgWait`, same run, ride and day; only with `--origins production` | Checks the replay itself, without actuals |
 | `hourly_open` | Each open park hour; model and baseline **paired** on the same cells | Primary metric |
 | `daily_open` | Each park day over its open hours, weighted by open samples | Daily view of the same |
 
 Known differences from the recorded production numbers:
 - raw rows from before the last archive are hourly now, where they were 30-minute then;
 - `DateContext` rows hold their latest values, not the values at issue time;
-- origins are the scheduled run time, while real runs start hours later. This mostly affects `same_day`: the two production runs that did start near 22:00 Pacific (Oct 24 and Dec 2) recorded `same_day` errors of 8.6 and 13.5 minutes with a strongly negative bias, matching the backtest's `same_day`.
+- with `--origins nightly`, origins are the scheduled run time, while real runs start hours later. This mostly affects `same_day`: the two production runs that did start near 22:00 Pacific (Oct 24 and Dec 2) recorded `same_day` errors of 8.6 and 13.5 minutes with a strongly negative bias, matching the backtest's `same_day`.
 
 ## DCA Kaggle Historical Import
 
