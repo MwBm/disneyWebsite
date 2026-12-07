@@ -1,0 +1,347 @@
+"""Rolling-origin backtest: replay the nightly job at past issue times and score it.
+
+For each origin (a past train run, by default at its scheduled 06:17 UTC; real
+runs started hours late, see nightly_origins) the engine keeps only history
+recorded before it, applies the production rules as of that moment (stale
+rides, headliners, cross-ride features, lag lookups), trains without CV, and
+predicts the slots `h` park days ahead for each requested horizon. The
+seasonal-naive baseline predicts the same slots from HourlyWait days before
+the issue date. Both are scored against HourlyWait.
+
+Three metrics, per horizon (see score):
+- daily_all_slots: production's ForecastEvaluation definition. Validates this
+  harness against the recorded production numbers.
+- hourly_open: per open park hour, model and baseline paired. Primary metric.
+- daily_open: per park day over its open hours, weighted by open samples.
+
+Read-only against the database:
+
+    python backtest.py --first-issue 2026-10-24 --last-issue 2026-12-04 --every 3 \\
+        --output /tmp/backtest.json
+"""
+
+import argparse
+import json
+import logging
+import math
+import sys
+from collections import defaultdict
+from datetime import date, datetime, time, timedelta, timezone
+from typing import NamedTuple
+
+import numpy as np
+
+from baseline import BASELINE_LOOKBACK_DAYS, HourlyWaits, baseline_slot_predictions, fetch_hourly_waits, issue_date_of
+from common import PARK_TZ, as_utc, connect, database_url_from_env, park_date_key, park_hour
+from model import predict_for_ride, resolve_headliner_ids, train_ride_models
+from pipeline import (
+    EVALUATION_HORIZONS,
+    MODEL_VERSION,
+    active_ride_keys,
+    attach_cross_ride_features,
+    attach_training_contexts,
+    build_forecast_slots,
+    compute_cross_ride_profile,
+    compute_lag_features,
+    fetch_date_contexts,
+    lag_features_for_slots,
+    load_eligible_history,
+    serving_lag_lookup_from_history,
+)
+from schemas import DateContext, LagFeatures, RideHistory
+
+logger = logging.getLogger(__name__)
+
+NIGHTLY_RUN_UTC = time(6, 17)  # train.yml's cron
+DEFAULT_HORIZONS = tuple(sorted(EVALUATION_HORIZONS))
+
+
+class ForecastPoint(NamedTuple):
+    origin: datetime
+    horizon_days: int
+    park_id: int
+    ride_id: int
+    slot: datetime
+    model: int
+    baseline: float | None
+
+
+def nightly_origins(first_issue: date, last_issue: date, every_days: int) -> list[datetime]:
+    """The 06:17 UTC train runs for Pacific issue dates first_issue..last_issue, every `every_days`.
+
+    06:17 UTC is the previous evening in Pacific time, so issue date D is the
+    run on UTC date D + 1. This is the scheduled time; GitHub has started real
+    runs hours later (ModelRun.trainingCutoff), so the same-day horizon here
+    covers fewer slots than production's same_day bucket did.
+    """
+    if every_days < 1:
+        raise ValueError(f"every_days must be at least 1, got {every_days}")
+    origins = []
+    day = first_issue
+    while day <= last_issue:
+        origins.append(datetime.combine(day + timedelta(days=1), NIGHTLY_RUN_UTC, tzinfo=timezone.utc))
+        day += timedelta(days=every_days)
+    return origins
+
+
+def backtest(
+    history: list[RideHistory],
+    slot_contexts: dict[tuple[int, str], DateContext],
+    waits: HourlyWaits,
+    origins: list[datetime],
+    horizons,
+) -> list[ForecastPoint]:
+    """Model and baseline predictions at every origin, for the requested horizons.
+
+    `history` must already carry contexts and compute_lag_features: a record's
+    lags read only earlier days, so enriching once and cutting per origin is
+    the same as enriching each cut (tests/test_backtest_inputs.py checks it).
+    Everything else that pools across records is recomputed per origin.
+    """
+    horizons = sorted(set(horizons))
+    if not origins or not horizons:
+        return []
+    points: list[ForecastPoint] = []
+    for origin in origins:
+        points.extend(_backtest_origin(history, slot_contexts, waits, as_utc(origin), horizons))
+    return points
+
+
+def _backtest_origin(history, slot_contexts, waits, origin, horizons) -> list[ForecastPoint]:
+    issue_date = issue_date_of(origin)
+    cut = [r for r in history if as_utc(r.recorded_at) < origin]
+    active = active_ride_keys(cut, origin)
+    cut = [r for r in cut if (r.park_id, r.ride_id) in active]
+    if not cut:
+        logger.warning("No active ride history before %s; skipping origin", origin.isoformat())
+        return []
+
+    headliner_ids = resolve_headliner_ids(cut)
+    cut = attach_cross_ride_features(cut, headliner_ids)
+    profile = compute_cross_ride_profile(cut)
+    models = train_ride_models(cut, cross_validate=False)
+
+    def horizon_of(slot: datetime) -> int:
+        return (as_utc(slot).astimezone(PARK_TZ).date() - issue_date).days
+
+    slots = [s for s in build_forecast_slots(origin, days=horizons[-1] + 1) if horizon_of(s) in horizons]
+    ride_keys = sorted(models)
+    lags = lag_features_for_slots(serving_lag_lookup_from_history(cut, origin), ride_keys, slots, profile)
+    baseline = baseline_slot_predictions(waits, ride_keys, slots, issue_date)
+
+    points = []
+    for park_id, ride_id in ride_keys:
+        lag_list = [lags.get((park_id, ride_id, park_date_key(s), park_hour(s)), LagFeatures()) for s in slots]
+        context_list = [slot_contexts.get((park_id, park_date_key(s))) for s in slots]
+        forecasts = predict_for_ride(models[(park_id, ride_id)], ride_id, slots, context_list, lag_list, park_id)
+        for slot, forecast in zip(slots, forecasts):
+            points.append(ForecastPoint(
+                origin, horizon_of(slot), park_id, ride_id, slot,
+                forecast.predicted_wait, baseline.get((park_id, ride_id, slot)),
+            ))
+    logger.info("Origin %s: %d rides, %d points", origin.isoformat(), len(ride_keys), len(points))
+    return points
+
+
+# ---------------------------------------------------------------------------
+# Metrics
+# ---------------------------------------------------------------------------
+
+def pg_round(value: float) -> int:
+    """Postgres ROUND on a numeric: half away from zero (waits are never negative)."""
+    return int(math.floor(value + 0.5))
+
+
+def _stats(errors: list[float]) -> dict:
+    if not errors:
+        return {"mae": None, "bias": None, "n": 0}
+    return {"mae": float(np.mean(np.abs(errors))), "bias": float(np.mean(errors)), "n": len(errors)}
+
+
+def _summarize(cells: dict[int, list[tuple[float, float | None, float]]]) -> dict[int, dict]:
+    """cells: horizon -> [(model, baseline, actual)], baseline None when unpaired."""
+    out = {}
+    for horizon, rows in sorted(cells.items()):
+        out[horizon] = {
+            "model": _stats([m - a for m, _, a in rows]),
+            "baseline": _stats([b - a for _, b, a in rows if b is not None]),
+        }
+    return out
+
+
+def score(points: list[ForecastPoint], waits: HourlyWaits) -> dict[str, dict[int, dict]]:
+    """MAE, bias and n per horizon, for the model and the baseline, three ways.
+
+    hourly_open and daily_open are paired: a cell counts only when it has an
+    actual and both predictions. daily_all_slots mirrors production's
+    ForecastEvaluation instead: the model's mean over every slot of the day
+    (rounded by Python), the baseline's over the slots it covers, and the
+    day's open-sample mean (rounded by Postgres) as the actual.
+    """
+    # (origin, horizon, park, ride, date, hour) -> model and baseline slot values
+    hours: dict[tuple, tuple[list[float], list[float]]] = defaultdict(lambda: ([], []))
+    # (origin, horizon, park, ride, date) -> every slot's model and baseline value
+    days: dict[tuple, tuple[list[float], list[float]]] = defaultdict(lambda: ([], []))
+    for p in points:
+        local = as_utc(p.slot).astimezone(PARK_TZ)
+        model_values, baseline_values = hours[(p.origin, p.horizon_days, p.park_id, p.ride_id, local.date(), local.hour)]
+        model_values.append(p.model)
+        if p.baseline is not None:
+            baseline_values.append(p.baseline)
+        day_model, day_baseline = days[(p.origin, p.horizon_days, p.park_id, p.ride_id, local.date())]
+        day_model.append(p.model)
+        if p.baseline is not None:
+            day_baseline.append(p.baseline)
+
+    hourly_cells: dict[int, list] = defaultdict(list)
+    open_days: dict[tuple, list[tuple[float, float, float, int]]] = defaultdict(list)
+    for (origin, horizon, park_id, ride_id, day, hour), (model_values, baseline_values) in hours.items():
+        actual = waits.get((park_id, ride_id, day, hour))
+        if actual is None or not baseline_values:
+            continue
+        model, base = float(np.mean(model_values)), float(np.mean(baseline_values))
+        hourly_cells[horizon].append((model, base, actual.avg_wait))
+        open_days[(origin, horizon, park_id, ride_id, day)].append((model, base, actual.avg_wait, actual.open_samples))
+
+    daily_open_cells: dict[int, list] = defaultdict(list)
+    for (_, horizon, *_), rows in open_days.items():
+        weights = np.array([n for *_, n in rows], dtype=float)
+        weighted = [float(np.average([row[i] for row in rows], weights=weights)) for i in range(3)]
+        daily_open_cells[horizon].append(tuple(weighted))
+
+    day_actuals: dict[tuple[int, int, date], tuple[float, int]] = defaultdict(lambda: (0.0, 0))
+    for (park_id, ride_id, day, _), wait in waits.items():
+        total, n = day_actuals[(park_id, ride_id, day)]
+        day_actuals[(park_id, ride_id, day)] = (total + wait.avg_wait * wait.open_samples, n + wait.open_samples)
+
+    all_slot_cells: dict[int, list] = defaultdict(list)
+    for (_, horizon, park_id, ride_id, day), (model_values, baseline_values) in days.items():
+        total, n = day_actuals.get((park_id, ride_id, day), (0.0, 0))
+        if n == 0:
+            continue
+        actual = pg_round(total / n)
+        model = int(round(float(np.mean(model_values))))
+        base = int(round(float(np.mean(baseline_values)))) if baseline_values else None
+        all_slot_cells[horizon].append((model, base, actual))
+
+    return {
+        "hourly_open": _summarize(hourly_cells),
+        "daily_open": _summarize(daily_open_cells),
+        "daily_all_slots": _summarize(all_slot_cells),
+    }
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+PRODUCTION_EVALUATION_SQL = """
+    SELECT evaluation."horizonBucket", AVG(evaluation.mae)::float, AVG(evaluation."predictedAvgWait" - evaluation."actualAvgWait")::float, COUNT(*)
+    FROM "ForecastEvaluation" AS evaluation
+    JOIN "ModelRun" AS run ON run.id = evaluation."modelRunId"
+    WHERE run.version = %s
+      AND evaluation.mae IS NOT NULL
+      AND (run."trainingCutoff" AT TIME ZONE 'UTC' AT TIME ZONE 'America/Los_Angeles')::date = ANY(%s)
+    GROUP BY 1
+"""
+
+
+def fetch_production_evaluation(conn, issue_dates: list[date]) -> dict[int, dict]:
+    """Recorded production MAE per horizon for the model runs issued on these dates."""
+    buckets = {bucket: horizon for horizon, bucket in EVALUATION_HORIZONS.items()}
+    with conn.cursor() as cur:
+        cur.execute(PRODUCTION_EVALUATION_SQL, (MODEL_VERSION, issue_dates))
+        return {
+            buckets[bucket]: {"mae": mae, "bias": bias, "n": n}
+            for bucket, mae, bias, n in cur.fetchall()
+            if bucket in buckets
+        }
+
+
+def run(conn, origins: list[datetime], horizons) -> dict:
+    with conn.cursor() as cur:
+        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+    history = compute_lag_features(attach_training_contexts(conn, load_eligible_history(conn)))
+
+    issue_dates = [issue_date_of(o) for o in origins]
+    target_days = {d + timedelta(days=h) for d in issue_dates for h in horizons}
+    slot_contexts = fetch_date_contexts(
+        conn,
+        [(park_id, datetime.combine(d, time(12), tzinfo=PARK_TZ)) for d in target_days
+         for park_id in {r.park_id for r in history}],
+    )
+    waits = fetch_hourly_waits(
+        conn, min(issue_dates) - timedelta(days=BASELINE_LOOKBACK_DAYS), max(target_days) + timedelta(days=1)
+    )
+    points = backtest(history, slot_contexts, waits, origins, horizons)
+    return {
+        "model_version": MODEL_VERSION,
+        "issue_dates": [d.isoformat() for d in issue_dates],
+        "horizons": sorted(horizons),
+        "points": len(points),
+        "production": fetch_production_evaluation(conn, issue_dates),
+        "backtest": score(points, waits),
+    }
+
+
+def _fmt(stats: dict | None) -> str:
+    if not stats or not stats.get("n"):
+        return "—"
+    return f"{stats['mae']:5.2f} ({stats['bias']:+5.2f}) n={stats['n']}"
+
+
+def format_report(report: dict) -> str:
+    lines = [
+        f"Backtest of {report['model_version']} over issue dates "
+        f"{report['issue_dates'][0]} … {report['issue_dates'][-1]} ({len(report['issue_dates'])} origins)",
+        "MAE (bias) n, minutes",
+        "",
+        f"{'horizon':>7} | {'production (recorded)':>24} | {'backtest daily_all_slots':>24} | "
+        f"{'baseline daily_all_slots':>24} | {'model hourly_open':>24} | {'baseline hourly_open':>24}",
+    ]
+    bt_scores = report["backtest"]
+    for h in report["horizons"]:
+        lines.append(
+            f"{h:>7} | {_fmt(report['production'].get(h)):>24} | "
+            f"{_fmt(bt_scores['daily_all_slots'].get(h, {}).get('model')):>24} | "
+            f"{_fmt(bt_scores['daily_all_slots'].get(h, {}).get('baseline')):>24} | "
+            f"{_fmt(bt_scores['hourly_open'].get(h, {}).get('model')):>24} | "
+            f"{_fmt(bt_scores['hourly_open'].get(h, {}).get('baseline')):>24}"
+        )
+    return "\n".join(lines)
+
+
+def _parse_args(argv):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--first-issue", type=date.fromisoformat, required=True, help="first Pacific issue date")
+    parser.add_argument("--last-issue", type=date.fromisoformat, required=True, help="last Pacific issue date")
+    parser.add_argument("--every", type=int, default=1, help="days between origins (default 1)")
+    parser.add_argument("--horizons", default=",".join(map(str, DEFAULT_HORIZONS)),
+                        help="comma-separated park-day horizons (default: the evaluation horizons)")
+    parser.add_argument("--output", help="write the full report as JSON here")
+    return parser.parse_args(argv)
+
+
+def main(argv=None) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    args = _parse_args(argv)
+    db_url = database_url_from_env()
+    if not db_url:
+        print("DATABASE_URL (or DIRECT_URL) is not set", file=sys.stderr)
+        return 1
+    horizons = sorted({int(h) for h in args.horizons.split(",")})
+    origins = nightly_origins(args.first_issue, args.last_issue, args.every)
+    if not origins:
+        print("No origins in that range", file=sys.stderr)
+        return 1
+    with connect(db_url) as conn:
+        report = run(conn, origins, horizons)
+    print(format_report(report))
+    if args.output:
+        with open(args.output, "w") as f:
+            json.dump(report, f, indent=2, default=str)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

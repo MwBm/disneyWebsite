@@ -38,6 +38,8 @@ Jobs use `DATABASE_URL`, falling back to `DIRECT_URL`. `common.normalize_db_url`
 | `check_freshness.py` | Daily monitor run from freshness.yml; writes nothing. See [runbook-cron.md](runbook-cron.md#freshnessyml-forecast-freshness) |
 | `pipeline.py` | Training-data reads, lag and cross-ride features, forecast slots, and every forecast-side write |
 | `model.py` | `train_ride_models`, `predict_for_ride`, crowd-score calibration: XGBoost per ride |
+| `baseline.py` | Seasonal-naive baseline from the `HourlyWait` view; the nightly job records it beside the model |
+| `backtest.py` | Read-only rolling-origin backtest CLI: replays the nightly job at past issue times and scores the model and the baseline per horizon |
 | `common.py` | Shared settings (`PARK_TZ`, `WINDOW_MINUTES`, retention days, `JOBS`), DB URL handling, `connect()`, `run_logged_job()` |
 | `schemas.py` | Pydantic models (`RideHistory`, `RideForecast`, `DateContext`, `LagFeatures`) |
 | `import_dca_kaggle_history.py` | One-time importer for the DCA Kaggle dataset → `HourlyWaitSummary` |
@@ -73,9 +75,10 @@ It never reads from the database: at 48 runs a day, any read is multiplied again
    - `DailyForecast` slots, `ON CONFLICT ("rideId", "forecastFor")`;
    - `RideCatalog`: every ride in every park in the history is marked inactive, then each active (non-stale) ride is upserted as active with its latest name. The website reads forecasts only for active rides, so a stale ride's older forecast rows stop showing without being deleted;
    - `ParkDayForecast` (the 75th percentile of the day's slot crowd scores) and `RideDayForecast` (mean and max slot wait, mean confidence), one row per park/ride per day;
-   - `ForecastEvaluation` rows for horizons of 0, 1, 3, 7, 14 and 28 days, then actual daily averages backfilled from the last 31 days of `WaitTimeRecord` for past target dates.
+   - `ForecastEvaluation` rows for horizons of 0, 1, 3, 7, 14 and 28 days, for the model and, under a second `ModelRun` (`seasonal-naive-v1`), for the baseline on the same rides and slots;
+   - then actual daily averages from the `HourlyWait` view for every past target still missing one (no retention cap, because the view includes archived hours).
 
-train.yml runs at 06:17 UTC (23:17 Pacific in summer), so each run writes tonight's last slots plus the next 29 days. Today's daytime slots come from the previous night's run.
+train.yml is scheduled for 06:17 UTC (23:17 Pacific in summer), but GitHub starts scheduled runs hours late: from late October to early December 2026 most runs started between 05:00 and 11:00 Pacific on the *following* morning, and a few started late at night or in the afternoon. `ModelRun.trainingCutoff` records when each run really started. Each run writes the rest of its issue day plus the next 29 days, so when today's slots are written depends on when the run started.
 
 ## Archive (`archive.py`)
 
@@ -180,6 +183,55 @@ shows. Date context is already a per-ride ML feature, so it is not multiplied
 into the score a second time.
 
 ---
+
+## Evaluation and backtest
+
+Every model change is judged against a yardstick, not by eye.
+
+### Seasonal-naive baseline (`baseline.py`)
+
+For a target (park, ride, date, hour), the baseline is the **median open wait at the same weekday and hour over the 4 weeks before the issue date**. If there is none, it uses the median at that hour over the last 14 days. If that is also empty, it uses the ride's mean. It never reads the issue date (the run's Pacific date) itself, because that day is only partly observed when the run starts. Inputs come from `HourlyWait`.
+
+Each night `issue_baseline_evaluations` writes the baseline's daily means as `ForecastEvaluation` rows under their own `ModelRun`, with the same horizons as the model. It reads `HourlyWait` for the 35 park days before the issue date. To compare the two once actuals are in:
+
+```sql
+SELECT run.version, evaluation."horizonBucket", round(avg(evaluation.mae)::numeric, 2) AS mae, count(*)
+FROM "ForecastEvaluation" evaluation JOIN "ModelRun" run ON run.id = evaluation."modelRunId"
+WHERE evaluation.mae IS NOT NULL
+GROUP BY 1, 2 ORDER BY 2, 1;
+```
+
+### Backtest (`backtest.py`)
+
+```bash
+cd ml-service
+export DATABASE_URL="<Supabase pooler URL>"   # read-only transaction; the transaction pooler (6543) works
+python backtest.py --first-issue 2026-10-23 --last-issue 2026-12-05 --every 1 --output /tmp/backtest.json
+```
+
+Each origin is the scheduled 06:17 UTC run for a Pacific issue date. Real runs start hours later (see above), so the `same_day` horizon here covers only the late-evening slots, while production's `same_day` covers most of the day. Compare horizons of 1 day and more with production, and use `hourly_open` for model decisions. For each origin, the backtest does what the nightly job would have done then:
+1. Keep only history recorded before the origin.
+2. Apply the stale-ride rule, headliners and cross-ride features as of that moment.
+3. Train without CV (`train_ride_models(..., cross_validate=False)`, which gives the same final model).
+4. Build lag features through the serving path:
+   - `serving_lag_lookup_from_history` is checked against the database lookup by an integration test;
+   - `lag_features_for_slots` is the same function the nightly job uses.
+5. Predict the slots `h` park days ahead.
+
+The baseline predicts the same slots. Time is about 25 s to load, then about 17 s per origin.
+
+Metrics, per horizon, as MAE, bias (predicted − actual) and n:
+
+| Metric | Definition | Use |
+|---|---|---|
+| `daily_all_slots` | Production's `ForecastEvaluation`: mean over every slot of the day (closed hours included) against the day's open-sample mean | Checks the harness against the recorded production numbers, which the CLI prints alongside |
+| `hourly_open` | Each open park hour; model and baseline **paired** on the same cells | Primary metric |
+| `daily_open` | Each park day over its open hours, weighted by open samples | Daily view of the same |
+
+Known differences from the recorded production numbers:
+- raw rows from before the last archive are hourly now, where they were 30-minute then;
+- `DateContext` rows hold their latest values, not the values at issue time;
+- origins are the scheduled run time, while real runs start hours later. This mostly affects `same_day`: the two production runs that did start near 22:00 Pacific (Oct 24 and Dec 2) recorded `same_day` errors of 8.6 and 13.5 minutes with a strongly negative bias, matching the backtest's `same_day`.
 
 ## DCA Kaggle Historical Import
 

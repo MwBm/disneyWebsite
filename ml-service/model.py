@@ -169,16 +169,21 @@ def walk_forward_folds(n_samples: int, n_splits: int = WALK_FORWARD_SPLITS):
 def _train_ride_model(
     records: List[RideHistory],
     global_mean: float,
+    cross_validate: bool = True,
 ) -> Tuple[xgb.XGBRegressor, float, float]:
     """Expanding-window walk-forward CV for honest MAE, then final fit on all data.
 
     Returns (model, confidence, cv_mae_minutes). cv_mae is the mean across folds.
+    With cross_validate=False the folds are skipped (the backtest scores the
+    model itself) and the result reports no CV evidence, exactly as when no
+    fold is possible.
     """
     sorted_recs = sorted(records, key=lambda r: r.recorded_at)
     X_all, y_all = _build_matrix(sorted_recs)
 
+    folds = walk_forward_folds(len(sorted_recs)) if cross_validate else []
     fold_maes: List[float] = []
-    for train_idx, val_idx in walk_forward_folds(len(sorted_recs)):
+    for train_idx, val_idx in folds:
         cv_model = xgb.XGBRegressor(**_XGB_PARAMS)
         cv_model.fit(X_all[train_idx], y_all[train_idx])
         fold_maes.append(
@@ -223,8 +228,15 @@ def resolve_headliner_ids(
     return frozenset(ride_id for ride_id, _ in ranked[:take])
 
 
-def train_ride_models(rides: List[RideHistory]) -> Dict[Tuple[int, int], TrainedModel]:
-    """Train one XGBRegressor per (park, ride). Low-sample rides use hourly means."""
+def train_ride_models(
+    rides: List[RideHistory],
+    cross_validate: bool = True,
+) -> Dict[Tuple[int, int], TrainedModel]:
+    """Train one XGBRegressor per (park, ride). Low-sample rides use hourly means.
+
+    cross_validate=False skips walk-forward CV (4 extra fits per ride); the
+    final model is identical, but confidence falls back to FALLBACK_CONFIDENCE.
+    """
     ride_groups: Dict[Tuple[int, int], List[RideHistory]] = {}
     for r in rides:
         if r.is_open:
@@ -243,7 +255,7 @@ def train_ride_models(rides: List[RideHistory]) -> Dict[Tuple[int, int], Trained
             logger.info("Park %d ride %d: fallback (only %d samples, need %d)", park_id, ride_id, len(records), MIN_SAMPLES)
             result[(park_id, ride_id)] = TrainedModel(None, FALLBACK_CONFIDENCE, 0.0, hour_means, global_mean)
         else:
-            model, confidence, cv_mae = _train_ride_model(records, float(global_mean))
+            model, confidence, cv_mae = _train_ride_model(records, float(global_mean), cross_validate)
             logger.info("Park %d ride %d: trained, CV MAE=%.1f min, confidence=%.2f", park_id, ride_id, cv_mae, confidence)
             result[(park_id, ride_id)] = TrainedModel(model, confidence, cv_mae, hour_means, global_mean)
 

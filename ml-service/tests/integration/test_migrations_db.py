@@ -205,3 +205,58 @@ def test_every_table_in_the_migrated_database_has_rls(pg):
         "WHERE n.nspname = 'public' AND c.relkind = 'r' AND NOT c.relrowsecurity"
     ).fetchall()
     assert without_rls == [], f"enable row level security on {without_rls}"
+
+
+# ---------------------------------------------------------------------------
+# Views: HourlyWait and any later view
+# ---------------------------------------------------------------------------
+
+HOURLY_WAIT = "20261207000000_hourly_wait_view"
+
+
+def _apply_from(conn, first: str) -> None:
+    names = _migration_names()
+    for name in names[names.index(first):]:
+        conn.execute(_migration_sql(name))
+
+
+def test_every_view_runs_with_the_callers_privileges(pg):
+    """A view runs as its owner unless security_invoker is set, which bypasses RLS.
+
+    Guards future migrations: production's postgres owns every view and has
+    BYPASSRLS, so an owner-privileged view granted to the Data API would expose
+    every row of every table it reads.
+    """
+    views = pg.execute(
+        "SELECT c.relname, coalesce('security_invoker=true' = ANY(c.reloptions), false) "
+        "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = 'public' AND c.relkind IN ('v', 'm')"
+    ).fetchall()
+    assert ("HourlyWait", True) in views
+    assert [name for name, invoker in views if not invoker] == []
+
+
+@pytest.mark.parametrize("role", ["anon", "authenticated"])
+def test_data_api_roles_cannot_read_hourly_wait(supabase_like_db, role):
+    _apply_from(supabase_like_db, LOCKDOWN)
+
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        _as_role(supabase_like_db, role, 'SELECT count(*) FROM "HourlyWait"')
+
+
+def test_a_grant_on_hourly_wait_alone_still_exposes_no_rows(supabase_like_db):
+    """With security_invoker the caller needs the base tables too, which the lockdown revoked."""
+    _apply_from(supabase_like_db, LOCKDOWN)
+    supabase_like_db.execute('GRANT SELECT ON "HourlyWait" TO anon')
+
+    with pytest.raises(psycopg.errors.InsufficientPrivilege, match="WaitTimeRecord|HourlyWaitSummary"):
+        _as_role(supabase_like_db, "anon", 'SELECT count(*) FROM "HourlyWait"')
+
+
+def test_hourly_wait_still_hides_rows_if_base_table_grants_come_back(supabase_like_db):
+    """Even with every grant restored, RLS on the base tables applies through the view."""
+    _apply_from(supabase_like_db, LOCKDOWN)
+    supabase_like_db.execute('GRANT SELECT ON "HourlyWait", "WaitTimeRecord", "HourlyWaitSummary" TO anon')
+
+    assert _as_role(supabase_like_db, "anon", 'SELECT count(*) FROM "HourlyWait"') == [(0,)]
+    assert supabase_like_db.execute('SELECT count(*) FROM "HourlyWait"').fetchone() == (1,)

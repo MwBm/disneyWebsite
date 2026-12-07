@@ -111,6 +111,11 @@ Marked `integration` and deselected by default (`pytest.ini`). They cover what m
 - archive bucketing across both DST transitions, merges, renames and the hour-aligned cutoff;
 - forecast retention;
 - the full `train.main()` on seeded data, including a stale ride that a previous run had listed as active (deactivated, no forecast rows, counted in `staleRideCount`);
+- the nightly seasonal-naive baseline written beside the model through the real `HourlyWait` view;
+- the `HourlyWait` view: open-only averages, NULL for closed hours, per-park keys, the repeated fall-back hour, and **archiving never changes it** (`test_hourly_wait_db.py`);
+- views run with `security_invoker`, the Data API roles cannot read `HourlyWait`, and a grant on the view alone exposes nothing;
+- `issue_evaluations` and `backfill_evaluations` (`test_evaluations_db.py`): park-day horizons around UTC midnight and DST, in-place reissue, open-sample actuals across raw and archived hours with no retention cap, closed-all-day NULLs, per-park actuals, never rewriting a filled row;
+- the backtest's in-memory lag lookup equals the database lookup;
 - migration backfills applied to pre-existing rows;
 - the Data API lockdown under Supabase-like grants;
 - a check that every table has RLS.
@@ -177,6 +182,40 @@ python -m pytest tests/test_model.py -v
 - `staleRideDays` comes from `ride-config.json` and must be a positive integer (rejects 0, negatives, floats, strings, `true`, missing)
 - `active_ride_keys`: inclusive cutoff, closed-only and never-open rides are stale, a brand-new ride and a ride back from refurbishment are active, the same ride ID is judged per park, naive and Pacific `now` work
 - `generate_forecasts`: a stale ride gets no slot, daily or evaluation rows, is not trained, stays inactive in the catalogue, has no lag lookup, is never a headliner, is left out of crowd calibration and does not move the crowd score (fixture has 120 daytime slots so real calibration anchors are used); a park whose rides are all stale is still deactivated; every ride stale raises; `staleRideCount` is recorded
+
+### `tests/test_baseline.py`
+- Seasonal naive:
+  - median of the same weekday and hour over the 4 weeks before the issue date;
+  - never reads the issue date or later, in any rule;
+  - long horizons use the 4 weeks before the issue date;
+  - falls back to the same hour over 14 days, then the ride mean, then none;
+  - keyed per park.
+- Slot predictions share their hour's value; daily rows average a day's slots and round like the model's.
+
+### `tests/test_nightly_baseline.py`
+- `generate_forecasts` writes a `seasonal-naive-v1` `ModelRun` and baseline evaluations for the same horizons as the model.
+- The `HourlyWait` read stops before the issue date.
+- Stale rides get no baseline.
+- No history, or no evaluation horizon, writes no baseline run.
+
+### `tests/test_backtest_inputs.py`
+- The in-memory serving lookup ignores records at or after the issue time and averages closed samples like the raw SQL.
+- Training lags computed once equal lags computed on the cut history: the leakage guard for enriching once.
+- `cross_validate=False` fits once and gives the same final model.
+
+### `tests/test_backtest.py`
+- `score`:
+  - the paired hourly metric;
+  - open-sample-weighted daily metric;
+  - production-compatible daily metric with Python and Postgres rounding;
+  - unscored days;
+  - per-horizon pooling.
+- `backtest`:
+  - one point per ride per slot for the requested horizons;
+  - horizon 0 is only the slots after the issue time;
+  - adding future records changes nothing, and training sees only records before the origin;
+  - a ride stale at the origin gets no points.
+- Origins match train.yml's cron.
 
 ### `tests/test_train.py`
 - `train.main()` exits non-zero without `DATABASE_URL` / `DIRECT_URL`

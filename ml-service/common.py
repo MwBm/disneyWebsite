@@ -108,6 +108,11 @@ def as_utc(dt: datetime) -> datetime:
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
 
 
+def forecast_date(slot: datetime) -> datetime:
+    """The UTC-midnight key representing a park-local forecast date."""
+    return datetime.combine(as_utc(slot).astimezone(PARK_TZ).date(), datetime.min.time(), tzinfo=timezone.utc)
+
+
 def park_date_key(dt: datetime) -> str:
     return as_utc(dt).astimezone(PARK_TZ).strftime("%Y-%m-%d")
 

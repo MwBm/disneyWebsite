@@ -13,6 +13,7 @@ import train
 from collect import upsert_wait_records
 from common import log_collect_run, run_logged_job
 from model import MIN_SAMPLES
+import pipeline
 from pipeline import build_forecast_slots
 
 pytestmark = pytest.mark.integration
@@ -183,8 +184,33 @@ def test_train_deactivates_a_stale_ride_and_writes_it_no_forecast(pg):
     assert _count(pg, "DailyForecast", '"rideId" = 3') == 0
     assert _count(pg, "RideDayForecast", '"rideId" = 3') == 0
     assert _count(pg, "DailyForecast", '"rideId" = 1') > 0
-    [metrics] = [row[0] for row in pg.execute('SELECT metrics FROM "ModelRun"').fetchall()]
+    [metrics] = [row[0] for row in pg.execute(
+        'SELECT metrics FROM "ModelRun" WHERE version = %s', (pipeline.MODEL_VERSION,)
+    ).fetchall()]
     assert metrics["staleRideCount"] == 1
+
+
+def test_train_records_the_seasonal_naive_baseline_beside_the_model(pg):
+    from baseline import BASELINE_VERSION
+
+    now = datetime.now(timezone.utc)
+    _seed_training_data(pg, now)
+
+    assert train.main() == 0
+
+    runs = dict(pg.execute('SELECT version, id FROM "ModelRun"').fetchall())
+    assert set(runs) == {pipeline.MODEL_VERSION, BASELINE_VERSION}
+    baseline = pg.execute(
+        'SELECT "rideId", "horizonBucket", "predictedAvgWait" FROM "ForecastEvaluation" WHERE "modelRunId" = %s',
+        (runs[BASELINE_VERSION],),
+    ).fetchall()
+    model = pg.execute(
+        'SELECT "rideId", "horizonBucket" FROM "ForecastEvaluation" WHERE "modelRunId" = %s',
+        (runs[pipeline.MODEL_VERSION],),
+    ).fetchall()
+    # Ride 1 has four weeks of history; ride 2 only two days, both covered by a fallback rule.
+    assert sorted((r, b) for r, b, _ in baseline) == sorted(model)
+    assert all(0 <= wait <= 300 for _, _, wait in baseline)
 
 
 # ---------------------------------------------------------------------------
