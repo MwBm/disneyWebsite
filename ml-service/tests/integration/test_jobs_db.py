@@ -239,6 +239,12 @@ def test_train_deactivates_a_stale_ride_and_writes_it_no_forecast(pg, open_meteo
         'SELECT metrics FROM "ModelRun" WHERE version = %s', (pipeline.MODEL_VERSION,)
     ).fetchall()]
     assert metrics["staleRideCount"] == 1
+    # The runtime guard's state round-trips through jsonb, quiet on this healthy history.
+    guard = metrics["guard"]
+    assert set(guard) == {"rows", "modelMae", "baselineMae", "ratio", "limit", "tripped"}
+    assert guard["rows"] > 0 and guard["limit"] == 1.05 and guard["tripped"] is False
+    assert 0 < guard["ratio"] < 1.05
+    assert (metrics["guardedRideCount"], metrics["guardedRides"]) == (0, [])
 
 
 def test_train_records_the_seasonal_naive_baseline_beside_the_model(pg, open_meteo):

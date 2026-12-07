@@ -125,11 +125,11 @@ def _waits(last_day: date, n_days: int, rides=(1, 2)):
     return out
 
 
-def _run(waits, origins, horizons, context_for=None, *, first_day=None):
+def _run(waits, origins, horizons, context_for=None, *, first_day=None, cross_validate=False):
     context_for = context_for or as_of_context_for({}, {})
     days = [k[2] for k in waits]
     grid = WaitGrid.from_waits(waits, first_day=first_day or min(days), last_day=max(days) + timedelta(days=40))
-    return bt.backtest(grid, build_training_set(grid, context_for), waits, origins, horizons, context_for)
+    return bt.backtest(grid, build_training_set(grid, context_for), waits, origins, horizons, context_for, cross_validate)
 
 
 def test_backtest_emits_one_point_per_ride_slot_for_the_requested_horizons():
@@ -163,6 +163,23 @@ def test_training_uses_rows_before_the_issue_date_without_cv(monkeypatch):
     _run(_waits(ISSUE + timedelta(days=10), 40), origins, [1])
 
     assert cuts == [ISSUE, ISSUE + timedelta(days=3)]
+
+
+def test_cross_validation_runs_the_nightly_cv_and_its_guard_at_every_origin(monkeypatch, caplog):
+    flags = []
+    real = bt.train_ride_models
+
+    def spy(grid, training, before_day, ride_keys=None, cross_validate=True):
+        flags.append(cross_validate)
+        return real(grid, training, before_day, ride_keys, cross_validate=cross_validate)
+
+    monkeypatch.setattr(bt, "train_ride_models", spy)
+    caplog.set_level("INFO", logger=bt.logger.name)
+
+    points = _run(_waits(ISSUE + timedelta(days=10), 40), [ORIGIN, ORIGIN + timedelta(days=3)], [1], cross_validate=True)
+
+    assert flags == [True, True] and points
+    assert caplog.text.count("runtime guard {'rows'") == 2 and caplog.text.count("guarded rides") == 2
 
 
 def test_a_ride_stale_at_the_origin_gets_no_points():
@@ -432,6 +449,18 @@ def test_production_origins_use_the_requested_model_version(fake_db):
 
     [statement] = conn.statements
     assert statement.params == ("old-v1", date(2026, 11, 1), date(2026, 11, 3))
+
+
+def test_cli_cross_validation_is_off_unless_asked():
+    base = ["--first-issue", "2026-11-01", "--last-issue", "2026-11-03"]
+    assert bt._parse_args(base).cross_validate is False
+    assert bt._parse_args(base + ["--cross-validate"]).cross_validate is True
+
+
+def test_report_says_when_the_guard_was_on():
+    assert "runtime guard on" in bt.format_report(_report(cross_validate=True))
+    assert "runtime guard" not in bt.format_report(_report(cross_validate=False))
+    assert "runtime guard" not in bt.format_report(_report())  # reports written before P6
 
 
 def test_report_says_when_weather_was_off():

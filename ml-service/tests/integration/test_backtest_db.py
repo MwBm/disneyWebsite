@@ -136,6 +136,21 @@ def test_cli_replays_production_runs_read_only_and_pairs_their_predictions(pg, i
     assert pg.execute('SELECT COUNT(*) FROM "ForecastEvaluation"').fetchone()[0] == 1
 
 
+def test_cli_cross_validation_runs_the_guard_read_only(pg, insert_raw, tmp_path, capsys):
+    issue = date(2026, 12, 5)
+    _seed_history(insert_raw, issue - timedelta(days=1), 40)  # 560 open hours: a boosted ride with CV evidence
+    output = tmp_path / "report.json"
+
+    code = bt.main(["--first-issue", issue.isoformat(), "--last-issue", issue.isoformat(),
+                    "--horizons", "1", "--cross-validate", "--output", str(output)])
+
+    assert code == 0
+    report = json.loads(output.read_text())
+    assert report["cross_validate"] is True and report["points"] > 0
+    assert "nightly CV and runtime guard on" in capsys.readouterr().out
+    assert pg.execute('SELECT COUNT(*) FROM "ModelRun"').fetchone()[0] == 0
+
+
 def test_cli_with_no_production_runs_in_range_fails_cleanly(pg, capsys):
     code = bt.main(["--first-issue", "2026-12-04", "--last-issue", "2026-12-05", "--origins", "production"])
 

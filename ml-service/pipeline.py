@@ -20,6 +20,7 @@ from common import PARK_TZ, WINDOW_MINUTES, RideDaySummary, as_utc, forecast_dat
 from model import (
     CROWD_CALIBRATION_PERCENTILES,
     CROWD_DAILY_SCORE_PERCENTILE,
+    PairedErrors,
     _compute_crowd_score,
     build_crowd_calibration,
     predict_waits,
@@ -359,6 +360,7 @@ def create_model_run(
     stale_ride_count: int,
     context_coverage_metrics: dict | None = None,
     timings: dict | None = None,
+    guard: PairedErrors | None = None,
 ) -> str:
     """Record only aggregate validation metadata for a reproducible scoring run.
 
@@ -366,11 +368,20 @@ def create_model_run(
     contextCoverage, so a failing date-context sync shows up run by run.
     timings holds the seconds each phase took so far; record_timing adds the
     later ones, so the headroom under the job's timeout is visible.
+    guard is the runtime guard's state (model.PairedErrors.as_metrics), every
+    night, so its headroom under model.GUARD_RATIO is visible before it trips;
+    None without CV evidence. guardedRides lists the [park, ride] pairs that
+    published the seasonal-naive baseline because it tripped; meanCvMae covers
+    the boosted rides only.
     """
     cv_maes = [float(model.cv_mae_minutes) for model in trained_models.values() if model.model is not None]
+    guarded = sorted(key for key, model in trained_models.items() if model.guarded)
     metrics = {
         "rideModelCount": len(trained_models),
         "boostedRideCount": len([m for m in trained_models.values() if m.model is not None]),
+        "guardedRideCount": len(guarded),
+        "guardedRides": [list(key) for key in guarded],
+        "guard": guard.as_metrics() if guard is not None else None,
         "meanCvMae": round(float(np.mean(cv_maes)), 3) if cv_maes else None,
         "staleRideCount": stale_ride_count,
         "contextCoverage": context_coverage_metrics,
@@ -740,7 +751,8 @@ def generate_forecasts(conn, now: datetime, days: int) -> int:
     )
 
     started = clock.perf_counter()
-    trained_models = train_ride_models(grid, training, grid.offset(issue_date), active_keys)
+    trained = train_ride_models(grid, training, grid.offset(issue_date), active_keys)
+    trained_models = trained.models
     timings["fit"] = clock.perf_counter() - started
     if not trained_models:
         # Every ride going quiet for a week means collection is broken, not
@@ -762,7 +774,7 @@ def generate_forecasts(conn, now: datetime, days: int) -> int:
         "serving": serving_context_coverage(stored, {park_id for park_id, _ in ride_keys}, slots, now),
     }
     warn_on_low_serving_coverage(coverage["serving"])
-    model_run_id = create_model_run(conn, now, trained_models, len(stale_keys), coverage, timings)
+    model_run_id = create_model_run(conn, now, trained_models, len(stale_keys), coverage, timings, trained.guard)
 
     started = clock.perf_counter()
     all_ride_forecasts = forecast_slots(grid, trained_models, slots, issue_date, stored_context_for(stored))

@@ -21,7 +21,7 @@ from factories import (
     ride_names,
 )
 from features import FEATURE_LOOKBACK_DAYS, HourlyWait, WaitGrid
-from model import FALLBACK_CONFIDENCE, TrainedModel
+from model import FALLBACK_CONFIDENCE, PairedErrors, TrainedModel
 from pipeline import (
     PARK_CLOSED_LOCAL_HOURS,
     PARK_TZ,
@@ -339,6 +339,22 @@ def test_forecast_slots_skip_rides_without_a_model_and_use_fallbacks():
     assert sorted((k[1], f.predicted_wait) for k, f in forecasts.items()) == [(2, 12), (2, 33)]
 
 
+def test_a_guarded_ride_publishes_the_baseline_the_evaluation_scores_it_against():
+    """Guarded serving reads the seasonal_naive feature; it must equal baseline.py's value, rounded."""
+    from baseline import baseline_slot_predictions
+
+    waits = hourly_waits(1, days_before(ISSUE, 70), range(9, 21), lambda d, h: 10 + d.toordinal() * 7 % 13 + h)
+    grid = history_grid(waits, [(16, 1)], ISSUE)
+    days = [ISSUE + timedelta(days=h) for h in (0, 1, 3, 7, 14, 28)]
+    slots = [pacific(d.year, d.month, d.day, hour, minute) for d in days for hour in (9, 14, 20) for minute in (0, 30)]
+    models = {(16, 1): TrainedModel(None, 0.6, 2.0, {}, 0, guarded=True)}
+    forecasts = forecast_slots(grid, models, slots, ISSUE, lambda *a: None)
+    expected = baseline_slot_predictions(waits, [(16, 1)], slots, ISSUE)
+    assert len(expected) == len(slots)
+    assert {s: forecasts[(16, 1, s)].predicted_wait for s in slots} == {s: int(np.rint(v)) for (_, _, s), v in expected.items()}
+    assert {f.confidence for f in forecasts.values()} == {0.6}
+
+
 def test_forecast_slots_with_no_slots_are_empty():
     grid = history_grid(hourly_waits(1, days_before(ISSUE, 3)), [(16, 1)], ISSUE)
     assert forecast_slots(grid, {(16, 1): TrainedModel(_ByHour(), 0.7, 1.0, {}, 0)}, [], ISSUE, lambda *a: None) == {}
@@ -446,6 +462,60 @@ def test_the_model_run_records_phase_timings(fake_db):
     assert all(v >= 0 for v in metrics["timings"].values())
     write = _one(conn, "jsonb_set(metrics, ARRAY['timings'")
     assert write.params[0] == "write" and write.params[1] >= 0 and write.params[2] == run.params[0]
+
+
+class _AnyModel:
+    def predict(self, X):
+        return np.zeros(len(X))
+
+
+def _recorded_metrics(monkeypatch, trained_models, guard=None):
+    recorded = []
+    monkeypatch.setattr(pipeline, "insert_model_run", lambda conn, now, v, fv, metrics: recorded.append(metrics) or "run")
+    pipeline.create_model_run(None, NOW, trained_models, 0, guard=guard)
+    [metrics] = recorded
+    return metrics
+
+
+def test_a_tripped_guard_is_recorded_with_its_rides_kept_out_of_the_boosted_metrics(monkeypatch):
+    guard = PairedErrors(1000, 6000.0, 5000.0)
+    metrics = _recorded_metrics(monkeypatch, {
+        (17, 5): TrainedModel(None, 0.9, 1.0, {}, 0, guarded=True),
+        (16, 2): TrainedModel(None, 0.95, 0.5, {}, 0, guarded=True),
+        (16, 3): TrainedModel(None, FALLBACK_CONFIDENCE, 0.0, {}, 0),
+    }, guard)
+    assert metrics["rideModelCount"] == 3
+    assert metrics["boostedRideCount"] == 0
+    assert metrics["guardedRideCount"] == 2
+    assert metrics["guardedRides"] == [[16, 2], [17, 5]]
+    assert metrics["meanCvMae"] is None  # never the baseline's MAE
+    assert metrics["guard"] == guard.as_metrics() and metrics["guard"]["tripped"] is True
+    json.dumps(metrics)  # stored as jsonb
+
+
+def test_a_quiet_guard_still_records_its_headroom(monkeypatch):
+    guard = PairedErrors(1000, 4600.0, 5000.0)
+    metrics = _recorded_metrics(monkeypatch, {(16, 1): TrainedModel(_AnyModel(), 0.8, 4.0, {}, 0)}, guard)
+    assert (metrics["guardedRideCount"], metrics["guardedRides"]) == (0, [])
+    assert metrics["guard"]["ratio"] == 0.92 and metrics["guard"]["tripped"] is False
+    assert metrics["meanCvMae"] == 4.0
+
+
+def test_no_cv_evidence_records_no_guard(monkeypatch):
+    assert _recorded_metrics(monkeypatch, {(16, 1): TrainedModel(None, FALLBACK_CONFIDENCE, 0.0, {}, 0)})["guard"] is None
+
+
+def test_the_model_run_records_the_guard_end_to_end(fake_db, monkeypatch):
+    seen = []
+    real = pipeline.train_ride_models
+    monkeypatch.setattr(pipeline, "train_ride_models", lambda *a, **k: seen.append(real(*a, **k)) or seen[-1])
+    conn, _ = _run(fake_db)
+    run = [s for s in conn.statements if 'INSERT INTO "ModelRun"' in s.sql][0]
+    metrics = json.loads(run.params[4])
+    [trained] = seen
+    assert trained.guard is not None  # the fixture has enough history for CV
+    assert metrics["guard"] == trained.guard.as_metrics()
+    assert metrics["guardedRides"] == [list(k) for k in sorted(k for k, m in trained.models.items() if m.guarded)]
 
 
 def test_the_model_run_is_labelled_with_the_current_versions(fake_db):

@@ -111,7 +111,7 @@ Marked `integration` and deselected by default (`pytest.ini`). `conftest.py` pro
 - the `JobKind` enum cast;
 - archive bucketing across both DST transitions, merges, renames and the hour-aligned cutoff;
 - forecast retention;
-- the full `train.main()` on seeded data, including a stale ride that a previous run had listed as active (deactivated, no forecast rows, counted in `staleRideCount`);
+- the full `train.main()` on seeded data, including a stale ride that a previous run had listed as active (deactivated, no forecast rows, counted in `staleRideCount`), with the runtime guard's state round-tripping through `metrics` (quiet: ratio under 1.05, no guarded ride);
 - the nightly seasonal-naive baseline written beside the model through the real `HourlyWait` view;
 - the `HourlyWait` view: open-only averages, NULL for closed hours, per-park keys, the repeated fall-back hour, and **archiving never changes it** (`test_hourly_wait_db.py`);
 - views run with `security_invoker`, the Data API roles cannot read `HourlyWait`, and a grant on the view alone exposes nothing;
@@ -121,7 +121,7 @@ Marked `integration` and deselected by default (`pytest.ini`). `conftest.py` pro
 - `train.main()` stores observed weather and records `contextCoverage`, and still succeeds when the archive is down;
 - `--once-per-day` against real `ModelRun` rows: a second run on the same Pacific date skips while a forced run trains; the check compares Pacific dates across the UTC midnight and in PDT, and ignores other model versions and the baseline;
 - `WeatherObservation` is closed to the Data API, stays revoked even if default grants come back, and RLS hides rows if a grant is added; the new `DateContext` schedule columns are nullable;
-- the backtest's production replay (`test_backtest_db.py`): runs picked by Pacific issue date and model version, the origin equal to the stored millisecond `trainingCutoff`, evaluation rows read back with park dates, horizons and NULL actuals, the full `--origins production` CLI pairing a prediction while writing nothing, and the snapshot transaction refusing writes;
+- the backtest's production replay (`test_backtest_db.py`): runs picked by Pacific issue date and model version, the origin equal to the stored millisecond `trainingCutoff`, evaluation rows read back with park dates, horizons and NULL actuals, the full `--origins production` CLI pairing a prediction while writing nothing, the `--cross-validate` CLI recording the flag and writing nothing, and the snapshot transaction refusing writes;
 - migration backfills applied to pre-existing rows;
 - the Data API lockdown under Supabase-like grants;
 - a check that every table has RLS.
@@ -164,7 +164,8 @@ python -m pytest tests/test_model.py -v
 - `train_ride_models`: a ride with enough open hours gets a `RideModel` on the shared booster, a small ride falls back while the others share the model, and only fallback rides fit nothing; `MIN_SAMPLES` counts open hours, not expanded rows; hour means and the global mean come only from hours before the cutoff; a ride with no open hour before the cutoff gets no model; the same ride ID in two parks is two rides (separate codes and levels); rides share one fit but keep their own level; `ride_keys` limits which rides train and other rides never reach the fit; training is deterministic
 - `with_ride_columns` appends the park ID and the grid index as float32
 - CV: `cross_validate=False` fits only the final model; with CV, one fit per fold plus the final one however many rides; each ride's `cv_mae` is its mean across folds over its own validation rows; no validation evidence never reports confidence 1.0 (it falls back to `FALLBACK_CONFIDENCE`); confidence is relative to the mean (a zero mean counts as one minute) and bounded when CV error exceeds it
-- `predict_waits`: whole minutes within 0–300, **rounded, not truncated**; the fallback predicts the hour mean, then the global mean; no rows never calls the model; mismatched rows and hours, and a matrix with the wrong columns, raise
+- Runtime guard (`PairedErrors`): trips only above `GUARD_RATIO` × the baseline (exactly 1.05× is not) on at least `GUARD_MIN_ROWS` paired rows, a perfect baseline beats any error, both perfect is not a trip; sums and MAEs accumulate, the ratio is `None` for a perfect baseline; its metrics show the headroom whether or not it tripped. Through training: a losing model guards every boosted ride, each with its own latest-fold baseline MAE (checked independently) as confidence; the real model trips on exactly weekly waits, with a WARNING; a model that ties the baseline does not trip (ratio 1.000 logged); one ride losing alone does not trip when the model holds overall; only the latest fold decides (bad earlier folds don't trip, a bad latest fold does); too few paired rows, `cross_validate=False`, no boosted ride and no possible fold mean no trip or no guard; fallback rides are never guarded; a guarded ride the latest fold never validated gets `FALLBACK_CONFIDENCE`; the guard pairs only latest-fold rows that have a baseline, while each ride's CV MAE still covers every fold. Tests of training mechanics use the `unguarded` fixture, because the weekly synthetic waits make the baseline nearly perfect
+- `predict_waits`: whole minutes within 0–300, **rounded, not truncated**; the fallback predicts the hour mean, then the global mean; a guarded ride publishes its rounded, clipped `seasonal_naive` column, or the hour mean, then the global mean, where that is `NaN`; no rows never calls the model; mismatched rows and hours, and a matrix with the wrong columns (guarded rides too), raise
 - Headliners: explicit config wins; otherwise the top quartile by mean wait, at least one, ties broken by ride ID; empty history gives none
 - Crowd score: calibration maps P50/P75/P90 anchors to 50/75/90 from daytime hours only, sparse history uses the config fallback, the index weights headliners without a ride-count factor, scores stay within 0–100, and the constants match `ride-config.json`
 
@@ -201,7 +202,8 @@ An end-to-end accuracy check on synthetic history with a known level shift (abou
 - `load_hourly_history`: names first, then every open hour with no date bound and no names per row; excluded rides dropped by ID and by name, per park
 - Contexts: `as_of_context_for` uses the stored tier with observed weather near the issue date and climatology beyond the forecast horizon, and `use_weather=False` drops weather; `stored_context_for` is what the sync wrote whatever the issue date; `fetch_day_contexts` asks for every park and day and reads nothing for nothing; `fetch_date_contexts` keeps a NULL tier or weather unknown
 - `history_grid` ends the day before the issue date, always covers the feature lookback, starts at the oldest hour
-- `forecast_slots`: both half-hour slots get their hour's prediction and the model's confidence; rides without a model are skipped and fallbacks are used; serving asks the stored context of each slot day
+- `forecast_slots`: both half-hour slots get their hour's prediction and the model's confidence; rides without a model are skipped and fallbacks are used; a guarded ride publishes exactly `baseline_slot_predictions`, rounded, at horizons 0–28; serving asks the stored context of each slot day
+- `create_model_run`: a tripped guard's state is recorded with its rides sorted in `guardedRides`, counted in `guardedRideCount` and kept out of `boostedRideCount` and `meanCvMae`; a quiet guard still records its ratio; no CV evidence records `guard: null`; `generate_forecasts` records the guard training returned
 - `generate_forecasts` reads nothing when there are no slots, raises when no model trains, sets `REPEATABLE READ` first, upserts one row per ride per slot without committing, writes evaluations with 24 hourly predictions (`None` before opening), records phase timings and the current versions, and reads observed weather only up to the issue date
 - **Leakage guard**: nothing from the issue date on changes the nightly job's forecasts
 - `PARK_CLOSED_LOCAL_HOURS` matches `FORECAST_FIRST_LOCAL_HOUR` in `src/lib/forecast-queries.ts`
@@ -258,6 +260,7 @@ An end-to-end accuracy check on synthetic history with a known level shift (abou
   - one point per ride per slot for the requested horizons;
   - horizon 0 is only the slots after the issue time, and a morning origin (a late real run) replays the whole day from 08:00;
   - training uses rows before the issue date, without CV;
+  - `cross_validate=True` runs the CV and its guard at every origin and logs each origin's guard state and guarded-ride count;
   - a ride stale at the origin gets no points; an origin with no active ride is skipped; no origins or no horizons means no points.
 - Default origins are 05:00 Pacific (`TRAIN_LOCAL_TIME`) on each issue date across DST; `--origin-local-time` origins are that Pacific time on each issue date across DST and respect `--every`; an empty range or a bad step is rejected.
 - Production comparison:
@@ -265,7 +268,7 @@ An end-to-end accuracy check on synthetic history with a known level shift (abou
   - the recorded summary counts only rows with an actual;
   - `prediction_fidelity` pairs the same run, park, ride and park date, takes production's horizon, accepts a naive UTC cutoff, and pairs nothing for scheduled-time origins.
 - CLI: defaults to daily nightly origins, refuses `--every` with `--origins production` and unknown sources; accepts `--origin-local-time HH:MM`, rejects a bad value or one combined with production origins; the report names its origin source (including the local time) and shows `—` where a horizon has no numbers.
-- Slot contexts as of the issue date: observed weather one day out, climatology at 28 days, stored tier kept; nothing known is an empty context. `use_weather=False` strips weather from training rows and slots. `--model-version` reaches the production-origins query; the report says when weather was off.
+- Slot contexts as of the issue date: observed weather one day out, climatology at 28 days, stored tier kept; nothing known is an empty context. `use_weather=False` strips weather from training rows and slots. `--model-version` reaches the production-origins query; the report says when weather was off. `--cross-validate` is off unless asked, and the report says when the guard was on (older reports without the field read as off).
 
 ### `tests/test_train.py`
 - `train.main()` exits non-zero without `DATABASE_URL` / `DIRECT_URL`

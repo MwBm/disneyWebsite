@@ -99,30 +99,38 @@ def backtest(
     origins: list[datetime],
     horizons,
     context_for: ContextFor,
+    cross_validate: bool = False,
 ) -> list[ForecastPoint]:
     """Model and baseline predictions at every origin, for the requested horizons.
 
     `grid` and `training` cover all history (build_training_set over the whole
     grid); `waits` is the same history as HourlyWaits. Each origin trains on
     the rows with a target day before its issue date, and predicts with
-    `context_for`, the as-of context of the issue date.
+    `context_for`, the as-of context of the issue date. cross_validate runs
+    the nightly issue-date CV at each origin too, so the runtime guard
+    (model.GUARD_RATIO) can fire as it would in production; it costs
+    WALK_FORWARD_SPLITS extra fits per origin.
     """
     horizons = sorted(set(horizons))
     if not origins or not horizons:
         return []
     points: list[ForecastPoint] = []
     for origin in origins:
-        points.extend(_backtest_origin(grid, training, waits, as_utc(origin), horizons, context_for))
+        points.extend(_backtest_origin(grid, training, waits, as_utc(origin), horizons, context_for, cross_validate))
     return points
 
 
-def _backtest_origin(grid, training, waits, origin, horizons, context_for) -> list[ForecastPoint]:
+def _backtest_origin(grid, training, waits, origin, horizons, context_for, cross_validate=False) -> list[ForecastPoint]:
     issue_date = issue_date_of(origin)
     active = active_ride_keys(waits, origin)
-    models = train_ride_models(grid, training, grid.offset(issue_date), active, cross_validate=False)
+    trained = train_ride_models(grid, training, grid.offset(issue_date), active, cross_validate=cross_validate)
+    models = trained.models
     if not models:
         logger.warning("No active ride history before %s; skipping origin", origin.isoformat())
         return []
+    if trained.guard is not None:
+        logger.info("Origin %s: runtime guard %s, %d guarded rides",
+                    origin.isoformat(), trained.guard.as_metrics(), sum(m.guarded for m in models.values()))
 
     def horizon_of(slot: datetime) -> int:
         return (as_utc(slot).astimezone(PARK_TZ).date() - issue_date).days
@@ -361,6 +369,7 @@ def run(
     production_version: str = MODEL_VERSION,
     use_weather: bool = True,
     origin_label: Optional[str] = None,
+    cross_validate: bool = False,
 ) -> dict:
     """Backtest these origins and compare them with the recorded runs of `production_version`.
 
@@ -381,13 +390,14 @@ def run(
     training = build_training_set(grid, context_for)
     logger.info("Built %d training rows over %d days", len(training.y), grid.n_days)
 
-    points = backtest(grid, training, waits, origins, horizons, context_for)
+    points = backtest(grid, training, waits, origins, horizons, context_for, cross_validate)
     production_rows = fetch_production_evaluations(conn, issue_dates, production_version)
     return {
         "model_version": MODEL_VERSION,
         "feature_version": FEATURE_VERSION,
         "production_version": production_version,
         "use_weather": use_weather,
+        "cross_validate": cross_validate,
         "origin_source": origin_source,
         "origin_label": origin_label or ORIGIN_LABELS[origin_source],
         "origins": [as_utc(o).isoformat() for o in origins],
@@ -419,7 +429,8 @@ ORIGIN_LABELS = {
 def format_report(report: dict) -> str:
     lines = [
         f"Backtest of {report['model_version']} ({report['feature_version']}"
-        f"{'' if report['use_weather'] else ', weather features off'}) over issue dates "
+        f"{'' if report['use_weather'] else ', weather features off'}"
+        f"{', nightly CV and runtime guard on' if report.get('cross_validate') else ''}) over issue dates "
         f"{report['issue_dates'][0]} … {report['issue_dates'][-1]} "
         f"({len(report['origins'])} origins: {report.get('origin_label') or ORIGIN_LABELS[report['origin_source']]})",
         f"MAE (bias) n, minutes; production = recorded runs of {report['production_version']}; "
@@ -474,6 +485,9 @@ def _parse_args(argv):
                              f"--origins production (default: the current {MODEL_VERSION})")
     parser.add_argument("--no-weather", action="store_true",
                         help="make every weather feature unknown, in training and at the slots (ablation)")
+    parser.add_argument("--cross-validate", action="store_true",
+                        help="run the nightly CV at every origin, so the runtime guard can fire as in production "
+                             "(about 5x slower; pair with --every 7)")
     parser.add_argument("--output", help="write the full report as JSON here")
     args = parser.parse_args(argv)
     if args.origins == "production" and args.every is not None:
@@ -510,7 +524,7 @@ def main(argv=None) -> int:
         report = run(
             conn, origins, horizons, args.origins,
             production_version=args.model_version, use_weather=not args.no_weather,
-            origin_label=origin_label(args),
+            origin_label=origin_label(args), cross_validate=args.cross_validate,
         )
     print(format_report(report))
     if args.output:

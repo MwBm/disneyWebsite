@@ -4,7 +4,10 @@ Features come from features.py, the one builder shared by training, serving
 and the backtest. One LightGBM model is fitted on every ride's expanded
 training rows (every open hour at every TRAINING_HORIZONS entry), with the
 ride and its park as categorical columns; a ride with fewer than MIN_SAMPLES
-open hours falls back to its hourly means. Everything
+open hours falls back to its hourly means. When the latest issue-date CV
+fold shows the model losing to the seasonal-naive baseline by more than
+GUARD_RATIO over every boosted ride, the runtime guard trips and those rides
+publish the baseline instead (P6). Everything
 per-hour (sample counts, hourly means, headliners, crowd calibration) comes
 from the unexpanded hourly waits, so the horizon expansion never multiplies
 them.
@@ -14,6 +17,7 @@ import json
 import logging
 import os
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import date
 from typing import Dict, Iterable, List, NamedTuple, Optional, Tuple
 
@@ -30,6 +34,14 @@ FALLBACK_CONFIDENCE = 0.3  # used whenever no walk-forward CV estimate exists
 WALK_FORWARD_SPLITS = 4  # issue-date CV folds; see features.issue_date_folds
 HEADLINER_TOP_FRACTION = 0.25  # top quartile by mean wait when config lists none
 MAX_PREDICTED_WAIT = 300
+# The runtime guard (P6): if, on the latest CV fold, the model's MAE over every
+# boosted ride exceeds GUARD_RATIO × the seasonal-naive baseline's MAE on the
+# same rows (at least GUARD_MIN_ROWS of them), every boosted ride publishes the
+# baseline. 1.05 is the "no worse than the baseline" acceptance margin; never
+# loosen it to keep a model. Model-wide, not per ride: see runbook-ml-service.
+GUARD_RATIO = 1.05
+GUARD_MIN_ROWS = 200
+SEASONAL_NAIVE_COLUMN = FEATURE_NAMES.index("seasonal_naive")
 
 _CONFIG_PATH = os.path.join(os.path.dirname(__file__), "../src/lib/ride-config.json")
 
@@ -50,11 +62,12 @@ CROWD_DAILY_SCORE_PERCENTILE: float = _config["crowdDailyScorePercentile"]
 HEADLINER_RIDE_IDS: frozenset = frozenset(_config.get("headlinerRideIds", []))
 
 class TrainedModel(NamedTuple):
-    model: Optional["RideModel"]       # None → use hour_means fallback
+    model: Optional["RideModel"]       # None → guarded, or the hour_means fallback
     confidence: float                   # 0–1 derived from CV MAE; 0.3 for fallback rides
-    cv_mae_minutes: float               # issue-date CV MAE in minutes; 0.0 for fallback
+    cv_mae_minutes: float               # issue-date CV MAE in minutes (the baseline's when guarded); 0.0 for fallback
     hour_means: Dict[int, int]          # Pacific hour → mean open wait (fallback lookup)
     global_mean: int                    # fallback when hour has no history
+    guarded: bool = False               # True → the guard tripped: publish the seasonal_naive column
 
 
 class CrowdCalibration(NamedTuple):
@@ -134,17 +147,89 @@ def _hour_stats(hours: np.ndarray) -> tuple[int, Dict[int, int], int]:
     return count, hour_means, int(np.mean(hours[known]))
 
 
-def _fold_maes_by_ride(
+@dataclass
+class PairedErrors:
+    """Absolute-error sums of the model and the seasonal-naive baseline over the same rows."""
+
+    rows: int = 0
+    model_error: float = 0.0
+    baseline_error: float = 0.0
+
+    def add(self, model_errors: np.ndarray, baseline_errors: np.ndarray) -> None:
+        self.rows += len(model_errors)
+        self.model_error += float(model_errors.sum())
+        self.baseline_error += float(baseline_errors.sum())
+
+    @property
+    def model_mae(self) -> float:
+        return self.model_error / self.rows if self.rows else 0.0
+
+    @property
+    def baseline_mae(self) -> float:
+        return self.baseline_error / self.rows if self.rows else 0.0
+
+    @property
+    def ratio(self) -> Optional[float]:
+        """Model MAE / baseline MAE; None when the baseline is perfect (or there are no rows)."""
+        return self.model_error / self.baseline_error if self.baseline_error > 0 else None
+
+    def tripped(self) -> bool:
+        """The model loses to the baseline by more than GUARD_RATIO, on enough rows to judge."""
+        return self.rows >= GUARD_MIN_ROWS and self.model_error > GUARD_RATIO * self.baseline_error
+
+    def as_metrics(self) -> dict:
+        """The guard's state for ModelRun.metrics, recorded every night, tripped or not."""
+        return {
+            "rows": self.rows,
+            "modelMae": round(self.model_mae, 3),
+            "baselineMae": round(self.baseline_mae, 3),
+            "ratio": None if self.ratio is None else round(self.ratio, 4),
+            "limit": GUARD_RATIO,
+            "tripped": self.tripped(),
+        }
+
+
+class CvEvidence(NamedTuple):
+    fold_maes: Dict[int, List[float]]          # ride code -> the model's MAE in each fold that validates it
+    last_fold: PairedErrors                    # every boosted ride's paired rows in the latest fold: the guard
+    last_fold_by_ride: Dict[int, PairedErrors]  # the same rows per ride code: a guarded ride's confidence
+
+
+def _cross_validate(
     X: np.ndarray, y: np.ndarray, ride_code: np.ndarray, target_day: np.ndarray, issue_day: np.ndarray,
-) -> Dict[int, List[float]]:
-    """Issue-date walk-forward CV of the global model: each ride's MAE in each fold it is validated in."""
-    by_ride: Dict[int, List[float]] = defaultdict(list)
-    for train, val in issue_date_folds(target_day, issue_day, WALK_FORWARD_SPLITS):
+) -> Optional[CvEvidence]:
+    """Issue-date walk-forward CV of the global model; None when no fold is possible.
+
+    Each ride's fold MAEs cover all its validation rows. The guard's paired
+    errors come from the latest fold only, over the rows with a baseline: it
+    is trained on the most history and validated on the most recent regime.
+    Pooling earlier folds, or judging each ride on its own, tripped on healthy
+    models and cost accuracy (runbook-ml-service, Runtime guard).
+    """
+    folds = issue_date_folds(target_day, issue_day, WALK_FORWARD_SPLITS)
+    if not folds:
+        return None
+    fold_maes: Dict[int, List[float]] = defaultdict(list)
+    last_fold = PairedErrors()
+    last_fold_by_ride: Dict[int, PairedErrors] = defaultdict(PairedErrors)
+    for k, (train, val) in enumerate(folds):
         errors = np.abs(_fit(X[train], y[train]).predict(X[val]) - y[val])
         codes = ride_code[val]
         for code in np.unique(codes):
-            by_ride[int(code)].append(float(errors[codes == code].mean()))
-    return by_ride
+            fold_maes[int(code)].append(float(errors[codes == code].mean()))
+        if k == len(folds) - 1:
+            baseline_errors = np.abs(X[val, SEASONAL_NAIVE_COLUMN] - y[val])
+            paired = ~np.isnan(baseline_errors)
+            last_fold.add(errors[paired], baseline_errors[paired])
+            for code in np.unique(codes[paired]):
+                mine = paired & (codes == code)
+                last_fold_by_ride[int(code)].add(errors[mine], baseline_errors[mine])
+    return CvEvidence(dict(fold_maes), last_fold, dict(last_fold_by_ride))
+
+
+class TrainedRides(NamedTuple):
+    models: Dict[Tuple[int, int], TrainedModel]
+    guard: Optional[PairedErrors]  # the latest fold's model vs baseline over every boosted ride; None without CV evidence
 
 
 def _confidence(fold_maes: List[float], global_mean: float) -> Tuple[float, float]:
@@ -163,7 +248,7 @@ def train_ride_models(
     before_day: int,
     ride_keys: Optional[Iterable[Tuple[int, int]]] = None,
     cross_validate: bool = True,
-) -> Dict[Tuple[int, int], TrainedModel]:
+) -> TrainedRides:
     """One global model over every ride, from training rows with a target day before `before_day`.
 
     `ride_keys` defaults to every ride in the grid; a ride with no open hour
@@ -171,6 +256,12 @@ def train_ride_models(
     open hours (not expanded rows) gets its hourly means. The others share one
     LightGBM model, each seen through a RideModel. cv_mae_minutes is the
     ride's mean MAE across the issue-date folds that validate it.
+
+    With cross_validate, TrainedRides.guard is the latest fold's paired model
+    and baseline errors over every boosted ride. If it trips, every boosted
+    ride is guarded instead: no RideModel, and its confidence and cv_mae come
+    from its own baseline MAE on that fold. Fallback rides are never guarded,
+    and without cross_validate there is no guard.
     """
     keys = sorted(ride_keys) if ride_keys is not None else list(grid.ride_keys)
     result: Dict[Tuple[int, int], TrainedModel] = {}
@@ -188,22 +279,38 @@ def train_ride_models(
             continue
         modeled.append((key, i, hour_means, global_mean))
     if not modeled:
-        return result
+        return TrainedRides(result, None)
 
     index = np.concatenate([np.arange(s.start, s.stop) for s in (training.ride_slice(i, before_day) for _, i, _, _ in modeled)])
     ride_code = training.rows.ride_idx[index]
     X = with_ride_columns(training.X[index], grid, ride_code)
     y = training.y[index]
-    fold_maes = (
-        _fold_maes_by_ride(X, y, ride_code, training.rows.target_day[index], training.rows.issue_day[index])
-        if cross_validate else {}
+    evidence = (
+        _cross_validate(X, y, ride_code, training.rows.target_day[index], training.rows.issue_day[index])
+        if cross_validate else None
     )
+    guard = evidence.last_fold if evidence is not None else None
+    tripped = guard is not None and guard.tripped()
+    if tripped:
+        logger.warning(
+            "Runtime guard tripped: model MAE %.2f > %.2f × baseline MAE %.2f over %d latest-fold CV rows; "
+            "all %d boosted rides publish the seasonal-naive baseline",
+            guard.model_mae, GUARD_RATIO, guard.baseline_mae, guard.rows, len(modeled),
+        )
+    elif guard is not None:
+        logger.info("Runtime guard: model/baseline MAE ratio %s over %d latest-fold CV rows (limit %.2f)",
+                    "n/a" if guard.ratio is None else f"{guard.ratio:.3f}", guard.rows, GUARD_RATIO)
     booster = _fit(X, y)
     for key, i, hour_means, global_mean in modeled:
-        confidence, cv_mae = _confidence(fold_maes.get(i, []), float(global_mean))
+        if tripped:
+            own = evidence.last_fold_by_ride.get(i)
+            confidence, cv_mae = _confidence([own.baseline_mae] if own is not None else [], float(global_mean))
+            result[key] = TrainedModel(None, confidence, cv_mae, hour_means, global_mean, guarded=True)
+            continue
+        confidence, cv_mae = _confidence(evidence.fold_maes.get(i, []) if evidence is not None else [], float(global_mean))
         logger.info("Park %d ride %d: trained, CV MAE=%.1f min, confidence=%.2f", *key, cv_mae, confidence)
         result[key] = TrainedModel(RideModel(booster, grid, i), confidence, cv_mae, hour_means, global_mean)
-    return result
+    return TrainedRides(result, guard)
 
 
 def predict_waits(tm: TrainedModel, X: np.ndarray, hours: np.ndarray) -> np.ndarray:
@@ -212,12 +319,19 @@ def predict_waits(tm: TrainedModel, X: np.ndarray, hours: np.ndarray) -> np.ndar
         raise ValueError(f"X has {len(X)} rows but hours has {len(hours)}")
     if len(X) == 0:
         return np.empty(0, dtype=int)
-    if tm.model is None:
-        return np.array([max(0, tm.hour_means.get(int(h), tm.global_mean)) for h in hours], dtype=int)
+    fallback = np.array([max(0, tm.hour_means.get(int(h), tm.global_mean)) for h in hours], dtype=int)
+    if tm.model is None and not tm.guarded:
+        return fallback
     if X.shape[1] != len(FEATURE_NAMES):
         raise ValueError(f"X has {X.shape[1]} columns, expected {len(FEATURE_NAMES)}")
+    if tm.guarded:
+        # The baseline, or the hour mean where the ride has no history in its window.
+        baseline = X[:, SEASONAL_NAIVE_COLUMN]
+        raw = np.where(np.isnan(baseline), fallback, baseline)
+    else:
+        raw = tm.model.predict(X)
     # Round, never truncate: astype(int) alone would bias every forecast about half a minute low.
-    return np.rint(np.clip(tm.model.predict(X), 0, MAX_PREDICTED_WAIT)).astype(int)
+    return np.rint(np.clip(raw, 0, MAX_PREDICTED_WAIT)).astype(int)
 
 
 def resolve_headliner_ids(

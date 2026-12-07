@@ -71,7 +71,7 @@ def errors(grid):
     training = build_training_set(grid, _no_context)
     out = {h: ([], []) for h in HORIZONS}
     for issue_offset in ISSUE_OFFSETS:
-        models = train_ride_models(grid, training, issue_offset, cross_validate=False)
+        models = train_ride_models(grid, training, issue_offset, cross_validate=False).models
         issue = grid.day(issue_offset)
         for horizon, (model_errors, baseline_errors) in out.items():
             rows, labels = serving_rows(grid, sorted(models), [(issue + timedelta(days=horizon), h) for h in HOURS], issue)
@@ -107,7 +107,7 @@ def test_the_bias_check_catches_the_p2_target_anchored_setup(grid):
     training = build_training_set(grid, _no_context, horizons=(0,))
     errors = []
     for issue_offset in ISSUE_OFFSETS:
-        models = train_ride_models(grid, training, issue_offset, cross_validate=False)
+        models = train_ride_models(grid, training, issue_offset, cross_validate=False).models
         known = np.arange(grid.n_days)[None, :, None] < issue_offset
         masked = WaitGrid(grid.ride_keys, grid.first_day, np.where(known, grid.values, np.nan))
         target = issue_offset + 28

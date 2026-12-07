@@ -69,9 +69,9 @@ It never reads from the database: at 48 runs a day, any read is multiplied again
 3. `load_hourly_history`: every open hour from the `HourlyWait` view (open-sample means, raw and archived hours alike, no date bound; about 240k rows in Dec 2026), minus excluded rides, plus each ride's newest name from one `DISTINCT ON` lookup. Archive moves rows between the two underlying tables atomically, so there is no gap or overlap however late it runs
 4. Drop stale rides: a (park, ride) with no **open** hour starting in the last `staleRideDays` days (`ride-config.json`, default 7, cutoff inclusive). Closed hours don't count, because queue-times keeps listing a ride through a refurbishment as closed. A stale ride's history is removed before anything else is derived from it, so it is not trained or forecast, stays inactive in `RideCatalog`, cannot be a headliner, and does not shift the crowd-calibration anchors (left in, a closed headliner would make the score read low for the whole refurbishment). A ride returns as soon as it posts one open hour
 5. Keep only park days **before the issue date** (the run's Pacific date; that day is only partly observed when the run starts) and pivot them to the wait grid (`history_grid`). Build the training set: every open hour × each of `TRAINING_HORIZONS`, each row with its own issue date and that date's context (see [Features](#features-23-in-feature_names-order)). Resolve headliners; build one crowd calibration per park from the unexpanded hours
-6. `train_ride_models(...)`: one model per (park, ride). If no model trains at all (for example, no open hour anywhere for a week, which means collection is down), raise, so an empty forecast is never reported as a success
+6. `train_ride_models(...)`: one global model; each (park, ride) gets its view of it, its hourly means (too little history) or, if the runtime guard trips, the seasonal-naive baseline. If no model trains at all (for example, no open hour anywhere for a week, which means collection is down), raise, so an empty forecast is never reported as a success
 7. Fetch `DateContext` for the slots and measure context coverage: the share of training (park, day)s, and of slots in the next 7 park days, with a known tier and known weather. Below 90% for the next 7 days logs a WARNING naming the sync workflow
-8. `create_model_run()`: one `ModelRun` row with the model and feature versions, aggregate CV metrics, `staleRideCount`, `contextCoverage` (`{"training": {n, tier, weather}, "serving": {n, tier, weather}}`) and `timings` (seconds for `load`, `features` and `fit`; `write` is added at the end)
+8. `create_model_run()`: one `ModelRun` row with the model and feature versions, aggregate CV metrics (`meanCvMae` over the boosted rides only), the runtime guard's state (`guard`: rows, model and baseline MAE, ratio, limit, tripped) with `guardedRideCount` and `guardedRides` (`[[park, ride], ...]`, see [Runtime guard](#runtime-guard-p6-dec-2026)), `staleRideCount`, `contextCoverage` (`{"training": {n, tier, weather}, "serving": {n, tier, weather}}`) and `timings` (seconds for `load`, `features` and `fit`; `write` is added at the end)
 9. `forecast_slots(...)`: one feature row per ride × (park day, hour) issued today, one model call per ride; both half-hour slots of an hour share its prediction. One crowd score per slot per park
 10. Writes, all upserts:
    - `DailyForecast` slots, `ON CONFLICT ("rideId", "forecastFor")`;
@@ -131,7 +131,8 @@ A forecast issued on a park date (the **issue date**) may read only park days **
 - Every other ride's rows go into **one** LightGBM model. `with_ride_columns` appends two categorical columns: `park_id` and `ride_code`, the ride's index in the grid, so the same queue-times ride ID in two parks stays two rides. Each ride gets a `RideModel`, the shared booster seen from that ride: its `predict(X)` takes the usual `FEATURE_NAMES` columns
 - `lightgbm.train` with `objective="l1"` (the metric everywhere is MAE), 400 rounds, `learning_rate=0.05`, `num_leaves=63`, `min_data_in_leaf=200`, feature and row subsampling 0.8, `lambda_l2=1`, `cat_smooth=10`, `seed=42`, `deterministic=True`, 4 threads: a rerun on the same data gives the same forecasts
 - CV: issue-date walk-forward over all rows (`issue_date_folds`, 4 folds). The distinct target days are cut into consecutive blocks; fold *k* trains on rows whose **target** is before block *k* and validates on rows **issued** inside it, so a 28-day-ahead validation row is scored by a model that saw nothing after its issue date. A ride's `cv_mae_minutes` is its mean MAE over the folds that validate it, on its own rows. Then the final model is fitted on every row
-- Returns `Dict[(park_id, ride_id), TrainedModel]` (`model`, `confidence`, `cv_mae_minutes`, `hour_means`, `global_mean`). `hour_means` and `global_mean` come from the ride's open hours, not the expanded rows
+- **Runtime guard**: if, on the latest fold, the model's MAE over every boosted ride exceeds `GUARD_RATIO` (1.05) × the seasonal-naive baseline's MAE on the same rows, every boosted ride publishes the baseline instead. See [Runtime guard](#runtime-guard-p6-dec-2026)
+- Returns `TrainedRides(models, guard)`: `models` is `Dict[(park_id, ride_id), TrainedModel]` (`model`, `confidence`, `cv_mae_minutes`, `hour_means`, `global_mean`, `guarded`), `guard` the latest fold's `PairedErrors` (`None` without CV). `hour_means` and `global_mean` come from the ride's open hours, not the expanded rows
 
 **Confidence** = `clip(1 − cv_mae / max(global_mean, 1), 0, 1)`. If no CV fold validates the ride, it is 0.3, never 1.0.
 
@@ -147,6 +148,29 @@ Same 44 origins and paired, origin-resampled comparison as the [feature decision
 | Two-stage: park-day level (LightGBM) × the ride's hourly share of it | −0.01 [−0.23, +0.21]; h28 +0.84 worse | — |
 
 With `horizon_days`, the global model learned from rows straddling the synthetic world's level shift that a 28-day gap means waits rise, and extrapolated it. Without it, real-data accuracy is unchanged (+0.00 [−0.05, +0.05]); the lags' own ages tell the model how stale they are. Regularizing harder (`num_leaves=15`, `min_data_in_leaf=1000`, or `lambda_l2=10`) did not remove the bias. Quantile intervals were not added: nothing stores or shows an interval yet, and confidence stays the per-ride CV score.
+
+#### Runtime guard (P6, Dec 2026)
+
+The model must never publish worse forecasts than the baseline it is scored against. Each night's CV already scores the model on held-out, issue-date rows, so the guard reuses the **latest fold** (trained on the most history, validated on the most recent block):
+
+- The absolute errors of the model and of the `seasonal_naive` feature (the same values `baseline.py` publishes and evaluates) are pooled over every boosted ride's validation rows **that have a baseline**, so both sides cover the same rows (`model.PairedErrors`).
+- If there are at least `GUARD_MIN_ROWS` (200) such rows and the model's error sum is **more than** `GUARD_RATIO` (1.05) × the baseline's, the guard trips: every boosted ride becomes `TrainedModel(model=None, guarded=True)` and publishes its `seasonal_naive` column, rounded and clipped like any prediction, or its hour mean (then its overall mean) where the baseline has no value. 1.05 is the acceptance margin; never loosen it to keep a model.
+- A guarded ride's `cv_mae_minutes` is its own baseline MAE on that fold, and its confidence comes from that through the usual formula (`FALLBACK_CONFIDENCE` if the fold never validated it). Fallback rides (under `MIN_SAMPLES`) are never guarded; without CV (`cross_validate=False`) there is no guard.
+- Every run records the guard's state in `ModelRun.metrics.guard` (`rows`, `modelMae`, `baselineMae`, `ratio`, `limit`, `tripped`), so shrinking headroom shows before it trips, plus `guardedRideCount` and `guardedRides`. A trip logs a WARNING; guarded rides are not counted in `boostedRideCount` or `meanCvMae`.
+
+The guard only sees CV. A bug that exists only at serving (train/serve skew) is outside it; `tests/test_parity.py` and `tests/test_leakage.py` cover that.
+
+**Why model-wide and the latest fold only.** A per-ride guard was built first and backtested with `--cross-validate` on 7 weekly origins (Oct 23 – Dec 4, 06:00 Pacific). The variants were then replayed from the recorded CV evidence against P5's cells (the replay of the per-ride, all-folds variant matched its real run exactly):
+
+| Guard | Rides guarded per origin | Δ hourly_open MAE vs no guard (min), mean of 6 horizons | h0 |
+|---|---|---|---|
+| Per ride, all 4 folds pooled | 7–14 | +0.010 [−0.04, +0.06] | **+0.097 [+0.04, +0.15]** |
+| Per ride, latest 2 folds | 6–13 | +0.002 [−0.05, +0.05] | +0.083 [+0.01, +0.15] |
+| Per ride, latest fold | 0–4 | **+0.013 [+0.004, +0.023]** | +0.032 |
+| Per ride × horizon, latest fold | 2–5 | **+0.015 [+0.007, +0.024]** | +0.036 [+0.00, +0.07] |
+| **Model-wide, latest fold** (shipped) | 0 (ratio 0.91–0.925) | 0 | 0 |
+
+Every per-ride variant guarded rides the model then beat in the following weeks, mostly low-wait rides where the two are within noise of each other, so one ride's CV evidence does not predict which of them wins next. Pooled over every ride, the model's latest-fold MAE is 8–9% under the baseline's, far from the 1.05 limit, so the guard stays quiet on a healthy model and costs nothing, and trips when the model breaks everywhere (a bug, a bad feature, a collection gap). Earlier folds are weaker (less training history) and would lower the bar for no reason.
 
 **Headliners:** `headlinerRideIds` in `ride-config.json` when set; otherwise the top quartile of rides by mean open hourly wait (ties broken by ride ID).
 
@@ -217,6 +241,7 @@ It requests one calendar year per call and upserts, so reruns are safe. Days the
 
 `predict_waits(tm, X, hours)` predicts every row for one ride in one call.
 - A fallback ride (no learned model) gets its per-hour mean wait, or its overall mean for an hour it has never seen.
+- A guarded ride (the runtime guard tripped) gets its `seasonal_naive` feature, or the fallback where that is `NaN`.
 - Predictions are clipped to 0–300 minutes and **rounded** to whole minutes (before P3 they were truncated, about half a minute low on average).
 - No rows return an empty array; mismatched rows and hours, or a matrix with the wrong number of columns, raise `ValueError`.
 
@@ -283,12 +308,12 @@ python backtest.py --first-issue 2026-10-23 --last-issue 2026-12-05 --origin-loc
   - `--origin-local-time HH:MM` puts each origin at another Pacific wall-clock time on its issue date (DST-aware), for example `22:17` to see what a late-evening fallback run gets. Not allowed with `--origins production`.
 - `production`: each recorded run of the current `MODEL_VERSION` in the date range, at its `trainingCutoff`. Days with no run have no origin. Use it to check the harness: the report's `replay vs prod` column is the backtest's ride-day prediction minus the one production stored for the same run, ride and day, so it doesn't depend on how actuals are defined. `--every` is refused here.
 
-`--model-version` (default: the current `MODEL_VERSION`) picks whose recorded runs are the production comparison and the `production` origins. `--no-weather` makes every weather value unknown, in training and at the slots: the ablation for checking where a weather gain comes from.
+`--model-version` (default: the current `MODEL_VERSION`) picks whose recorded runs are the production comparison and the `production` origins. `--no-weather` makes every weather value unknown, in training and at the slots: the ablation for checking where a weather gain comes from. `--cross-validate` runs the nightly CV at every origin, so the [runtime guard](#runtime-guard-p6-dec-2026) can fire as it does in production; it costs 4 extra fits per origin, so pair it with `--every 7`. The log shows each origin's guard state and guarded-ride count, and the report header says the guard was on.
 
 For each origin, the backtest does what the nightly job would have done then:
 1. Keep only park days before the origin's issue date (its Pacific date).
 2. Apply the stale-ride rule, headliners and crowd calibration as of that moment.
-3. Train without CV (`train_ride_models(..., cross_validate=False)`, which gives the same final model) on training rows whose target is before the issue date.
+3. Train without CV (`train_ride_models(..., cross_validate=False)`, which gives the same final model but no guard; `--cross-validate` turns both on) on training rows whose target is before the issue date.
 4. Build the slot features through `forecast_slots`, the function the nightly job uses.
 5. Predict the slots `h` park days ahead.
 
