@@ -16,7 +16,22 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Call sync-date-context endpoint
+        env:
+          APP_URL: ${{ secrets.APP_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
         run: |
+          # APP_URL must be the deployed site's base URL. Fail with a clear
+          # message, without echoing the value (it could be a database URL
+          # with a password pasted into the wrong secret).
+          case "$APP_URL" in
+            *[[:space:]]*) bad=1 ;;
+            https://*) bad=0 ;;
+            *) bad=1 ;;
+          esac
+          if [ "$bad" = 1 ]; then
+            echo "::error::APP_URL secret must be the site's https:// base URL with no whitespace, e.g. https://<project>.vercel.app"
+            exit 1
+          fi
           curl -fsS \
-            -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" \
-            "${{ secrets.APP_URL }}/api/cron/sync-date-context"
+            -H "Authorization: Bearer $CRON_SECRET" \
+            "${APP_URL%/}/api/cron/sync-date-context"

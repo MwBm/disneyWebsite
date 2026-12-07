@@ -4,7 +4,9 @@ GitHub disables scheduled workflows after 60 days of repository inactivity.
 These tests keep the guard against that from quietly drifting.
 """
 
+import os
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -129,3 +131,72 @@ def test_date_context_sync_runs_daily_before_training():
     train = _daily_cron_minutes("train.yml")
     # GitHub often starts scheduled runs late; keep a real gap between them.
     assert train - sync >= 30, f"sync must start at least 30 min before train (sync={sync}, train={train})"
+
+
+def _sync_step() -> dict:
+    [step] = WORKFLOWS["sync-date-context.yml"]["jobs"]["sync"]["steps"]
+    return step
+
+
+def test_sync_passes_secrets_through_env_not_inline():
+    """Inline ${{ secrets.* }} is pasted into the script text before bash runs,
+    so a guard in the script could not inspect it safely."""
+    step = _sync_step()
+    assert step["env"] == {
+        "APP_URL": "${{ secrets.APP_URL }}",
+        "CRON_SECRET": "${{ secrets.CRON_SECRET }}",
+    }
+    assert "secrets." not in step["run"]
+
+
+def _run_sync_script(tmp_path: Path, app_url: str) -> tuple[subprocess.CompletedProcess, list[str]]:
+    """Run the sync step's script with a stub curl that records its arguments."""
+    calls = tmp_path / "curl-calls"
+    stub = tmp_path / "curl"
+    stub.write_text(f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" >> "{calls}"\n')
+    stub.chmod(0o755)
+    env = {
+        "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+        "APP_URL": app_url,
+        "CRON_SECRET": "test-secret",
+    }
+    result = subprocess.run(
+        ["bash", "-e", "-c", _sync_step()["run"]], env=env, capture_output=True, text=True
+    )
+    return result, calls.read_text().splitlines() if calls.exists() else []
+
+
+@pytest.mark.parametrize(
+    "app_url",
+    [
+        "postgresql://user:pass@db.example.supabase.co:5432/postgres",
+        "postgres://user:pass@host/db",
+        "http://disney.example.app",
+        "disney.example.app",
+        "",
+        " https://disney.example.app",
+        "https://disney.example.app\n",
+        "https://disney.example.app ",
+        "https://disney example.app",
+    ],
+)
+def test_sync_rejects_an_app_url_that_is_not_https(tmp_path, app_url):
+    result, curl_args = _run_sync_script(tmp_path, app_url)
+    assert result.returncode != 0
+    assert curl_args == [], "curl must not run with a bad APP_URL"
+    assert "APP_URL" in result.stdout
+    # The bad value may be a database URL with a password: never echo it.
+    if app_url.strip():
+        assert app_url.strip() not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "app_url",
+    ["https://disney.example.app", "https://disney.example.app/"],
+)
+def test_sync_calls_the_endpoint_for_an_https_app_url(tmp_path, app_url):
+    result, curl_args = _run_sync_script(tmp_path, app_url)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert curl_args[-1] == "https://disney.example.app/api/cron/sync-date-context"
+    assert "Authorization: Bearer test-secret" in curl_args
+    assert "-fsS" in curl_args
