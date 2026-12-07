@@ -9,6 +9,7 @@ from pipeline import (
     PARK_CLOSED_LOCAL_HOURS,
     PARK_TZ,
     attach_cross_ride_features,
+    attach_training_contexts,
     build_forecast_slots,
     compute_lag_features,
     fetch_date_contexts,
@@ -81,8 +82,8 @@ def _make_mock_conn(fetchall_rows):
 
 def test_fetch_date_contexts_returns_keyed_dict():
     rows = [
-        (16, date(2026, 6, 1), 3, None, True, False, 82.0, 60.0, 0.0, False),
-        (17, date(2026, 6, 2), 0, "Oogie Boogie", False, True, None, None, 3.2, None),
+        (16, date(2026, 6, 1), 3, None, 82.0, 60.0, 0.0),
+        (17, date(2026, 6, 2), None, "Oogie Boogie", None, None, 3.2),
     ]
     conn = _make_mock_conn(rows)
     dates = [
@@ -91,19 +92,13 @@ def test_fetch_date_contexts_returns_keyed_dict():
     ]
     result = fetch_date_contexts(conn, dates)
 
-    assert (16, "2026-06-01") in result
-    assert result[(16, "2026-06-01")].tier == 3
-    assert result[(16, "2026-06-01")].is_holiday is True
-    assert result[(16, "2026-06-01")].temp_high == 82.0
-    assert result[(16, "2026-06-01")].temp_low == 60.0
-    assert result[(16, "2026-06-01")].precip_mm == pytest.approx(0.0)
-    assert result[(16, "2026-06-01")].is_rainy is False
-
-    assert (17, "2026-06-02") in result
-    assert result[(17, "2026-06-02")].has_special_event is True
-    assert result[(17, "2026-06-02")].temp_high is None
-    assert result[(17, "2026-06-02")].precip_mm == pytest.approx(3.2)
-    assert result[(17, "2026-06-02")].is_rainy is False  # None → default False
+    assert result[(16, "2026-06-01")] == DateContext(
+        tier=3, has_special_event=False, temp_high=82.0, temp_low=60.0, precip_mm=0.0,
+    )
+    # A NULL tier or weather stays unknown; the row itself makes "no event" known.
+    assert result[(17, "2026-06-02")] == DateContext(
+        tier=None, has_special_event=True, temp_high=None, temp_low=None, precip_mm=3.2,
+    )
 
 
 def test_fetch_date_contexts_empty_dates_returns_empty():
@@ -229,30 +224,36 @@ def test_training_context_tier_flows_through():
     assert features[tier_idx] == pytest.approx(3.0)
 
 
-def test_context_attachment_pipeline():
-    history = [
-        RideHistory(
-            ride_id=1, ride_name="Test", land_name="Land",
-            wait_time=30, is_open=True,
-            recorded_at=datetime(2026, 6, 1, 19, 0, tzinfo=timezone.utc),
-        ),
-        RideHistory(
-            ride_id=1, ride_name="Test", land_name="Land",
-            wait_time=35, is_open=True,
-            recorded_at=datetime(2026, 6, 15, 19, 0, tzinfo=timezone.utc),
-        ),
-    ]
-    context_map = {"2026-06-01": DateContext(tier=2, is_holiday=True)}
-    augmented = [
-        r.model_copy(update={"context": context_map.get(park_date_key(r.recorded_at), DateContext())})
-        for r in history
-    ]
+CONTEXTS_KEY = 'FROM "DateContext"'
+OBSERVATIONS_KEY = 'FROM "WeatherObservation"'
 
-    assert all(r.context is not None for r in augmented)
-    assert augmented[0].context.tier == 2
-    assert augmented[0].context.is_holiday is True
-    assert augmented[1].context.tier == 0
-    assert augmented[1].context.is_holiday is False
+
+def test_training_contexts_use_stored_tier_and_observed_weather(fake_db):
+    day_1 = datetime(2026, 6, 1, 19, 0, tzinfo=timezone.utc)   # Jun 1 noon PDT
+    late = datetime(2026, 6, 2, 5, 30, tzinfo=timezone.utc)    # still Jun 1, 22:30 PDT
+    day_15 = datetime(2026, 6, 15, 19, 0, tzinfo=timezone.utc)
+    history = [
+        RideHistory(ride_id=1, ride_name="T", land_name="L", wait_time=30, is_open=True, recorded_at=t)
+        for t in (day_1, late, day_15)
+    ]
+    fake_db.results[CONTEXTS_KEY] = [(16, date(2026, 6, 1), 4, None, 99.0, 98.0, 50.0)]
+    fake_db.results[OBSERVATIONS_KEY] = [(date(2026, 6, 1), 81.0, 62.0, 0.0)]
+    conn = fake_db.connect("x")
+
+    first, evening, unknown = attach_training_contexts(conn, history)
+
+    # The stored forecast weather (99°F) is ignored; the observed day is used.
+    assert first.context == DateContext(tier=4, has_special_event=False, temp_high=81.0, temp_low=62.0, precip_mm=0.0)
+    assert evening.context == first.context
+    assert unknown.context == DateContext()
+    [observations] = [st for st in conn.statements if OBSERVATIONS_KEY in st.sql]
+    assert observations.params == (date(2026, 6, 1), date(2026, 6, 15))
+
+
+def test_training_contexts_of_no_history_read_nothing(fake_db):
+    conn = fake_db.connect("x")
+    assert attach_training_contexts(conn, []) == []
+    assert conn.statements == []
 
 
 # ---------------------------------------------------------------------------

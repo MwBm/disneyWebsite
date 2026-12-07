@@ -118,6 +118,45 @@ describe("fetchDateSchedule", () => {
     expect(result[0].specialEvent).toBeNull();
   });
 
+  it("returns the raw opening, closing and Lightning Lane price behind the tier", async () => {
+    mockFetch(makeScheduleResponse([
+      {
+        date: "2026-06-01",
+        type: "OPERATING",
+        openingTime: "2026-06-01T08:00:00-07:00",
+        closingTime: "2026-06-02T00:00:00-07:00",
+        purchases: [{ id: "lightninglanemultipass_330339", price: { amount: 3200 } }],
+      },
+    ]));
+    const [day] = await fetchDateSchedule("2026-06-01", "2026-06-01");
+    expect(day.openingTime).toEqual(new Date("2026-06-01T15:00:00Z"));
+    expect(day.closingTime).toEqual(new Date("2026-06-02T07:00:00Z"));
+    expect(day.llmpPriceCents).toBe(3200);
+  });
+
+  it("leaves the raw values null when a date has no OPERATING entry", async () => {
+    mockFetch(makeScheduleResponse([
+      { date: "2026-06-01", type: "INFO", description: "Park Hopping" },
+    ]));
+    const [day] = await fetchDateSchedule("2026-06-01", "2026-06-01");
+    expect(day).toMatchObject({ openingTime: null, closingTime: null, llmpPriceCents: null, tier: 2 });
+  });
+
+  it("ignores other purchases when reading the Lightning Lane price", async () => {
+    mockFetch(makeScheduleResponse([
+      {
+        date: "2026-06-01",
+        type: "OPERATING",
+        openingTime: "2026-06-01T08:00:00-07:00",
+        closingTime: "2026-06-01T23:00:00-07:00",
+        purchases: [{ id: "individual_lightning_lane_1", price: { amount: 2000 } }],
+      },
+    ]));
+    const [day] = await fetchDateSchedule("2026-06-01", "2026-06-01");
+    expect(day.llmpPriceCents).toBeNull();
+    expect(day.tier).toBe(3); // from 15 park hours
+  });
+
   describe("llmpCentsToTier boundaries", () => {
     const cases: [number, number][] = [
       [2500, 0],
@@ -303,6 +342,34 @@ describe("syncDateContext", () => {
         update: expect.objectContaining({ tierSource: "themeparks-wiki", isHoliday: false, isSchoolBreak: false }),
       })
     );
+  });
+
+  it("writes the raw schedule values on both create and update", async () => {
+    mockDateContextFindMany.mockResolvedValue([]);
+    mockFetch(makeScheduleResponse([
+      {
+        date: "2026-06-01",
+        type: "OPERATING",
+        openingTime: "2026-06-01T08:00:00-07:00",
+        closingTime: "2026-06-01T23:00:00-07:00",
+        purchases: [{ id: "lightninglanemultipass_330339", price: { amount: 3700 } }],
+      },
+    ]));
+    mockDateContextUpsert.mockResolvedValue({});
+    await syncDateContext(1);
+
+    const raw = {
+      openingTime: new Date("2026-06-01T15:00:00Z"),
+      closingTime: new Date("2026-06-02T06:00:00Z"),
+      llmpPriceCents: 3700,
+      tier: 4,
+    };
+    for (const [{ create, update }] of mockDateContextUpsert.mock.calls) {
+      expect(update).toMatchObject(raw);
+      expect(create).toMatchObject(raw);
+      expect(create).toMatchObject(update);
+    }
+    expect(mockDateContextUpsert).toHaveBeenCalledTimes(2); // both parks
   });
 
   it("persists isHoliday=true on Jul 4", async () => {

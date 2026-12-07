@@ -31,13 +31,21 @@ from baseline import (
     fetch_hourly_waits,
     issue_date_of,
 )
+from date_context import (
+    SERVING_COVERAGE_DAYS,
+    context_coverage,
+    coverage_shortfalls,
+    training_context,
+)
 from schemas import DateContext, LagFeatures, RideForecast, RideHistory
+from weather import fetch_weather_observations
 
 logger = logging.getLogger(__name__)
 
 FORECAST_SLOTS_PER_DAY = 24 * 60 // WINDOW_MINUTES
 MODEL_VERSION = "xgboost-per-ride-v2"
-FEATURE_VERSION = "park-aware-calendar-weather-lags-v1"
+# v2: derived holiday flags, observed training weather, NaN for unknown context.
+FEATURE_VERSION = "park-aware-calendar-weather-lags-v2"
 EVALUATION_HORIZONS = {
     0: "same_day",
     1: "1_day",
@@ -328,14 +336,19 @@ def fetch_date_contexts(
     conn,
     park_dates: list[tuple[int, datetime]],
 ) -> dict[tuple[int, str], DateContext]:
-    """Fetch contexts keyed by the park and Pacific-local date they describe."""
+    """Stored contexts keyed by the park and Pacific-local date they describe.
+
+    A row means the schedule was read for that date, so a NULL specialEvent is
+    a known "no event"; a date without a row is absent here and stays unknown.
+    The weather is what the sync stored: a forecast, or climatology beyond 16
+    days, or, for rows synced before Dec 2026, whatever the last sync wrote.
+    """
     unique_strs = list({park_date_key(d) for _, d in park_dates})
     park_ids = list({park_id for park_id, _ in park_dates})
     if not unique_strs or not park_ids:
         return {}
     sql = """
-        SELECT "parkId", date::date, tier, "specialEvent", "isHoliday", "isSchoolBreak",
-               "tempHigh", "tempLow", "precipMm", "isRainy"
+        SELECT "parkId", date::date, tier, "specialEvent", "tempHigh", "tempLow", "precipMm"
         FROM "DateContext"
         WHERE date::date = ANY(%s)
           AND "parkId" = ANY(%s)
@@ -343,19 +356,19 @@ def fetch_date_contexts(
     result: dict[tuple[int, str], DateContext] = {}
     with conn.cursor() as cur:
         cur.execute(sql, (unique_strs, park_ids))
-        for row in cur.fetchall():
-            park_id, date_value = row[0], row[1]
+        for park_id, date_value, tier, special_event, temp_high, temp_low, precip_mm in cur.fetchall():
             result[(park_id, date_value.strftime("%Y-%m-%d"))] = DateContext(
-                tier=row[2] or 0,
-                has_special_event=bool(row[3]),
-                is_holiday=bool(row[4]),
-                is_school_break=bool(row[5]),
-                temp_high=float(row[6]) if row[6] is not None else None,
-                temp_low=float(row[7]) if row[7] is not None else None,
-                precip_mm=float(row[8]) if row[8] is not None else 0.0,
-                is_rainy=bool(row[9]) if row[9] is not None else False,
+                tier=tier,
+                has_special_event=special_event is not None,
+                temp_high=_optional_float(temp_high),
+                temp_low=_optional_float(temp_low),
+                precip_mm=_optional_float(precip_mm),
             )
     return result
+
+
+def _optional_float(value) -> float | None:
+    return None if value is None else float(value)
 
 
 def _impute_cross_ride(
@@ -606,14 +619,21 @@ def upsert_ride_catalog(
     return len(rows)
 
 
-def create_model_run(conn, now: datetime, trained_models: dict, stale_ride_count: int) -> str:
-    """Record only aggregate validation metadata for a reproducible scoring run."""
+def create_model_run(
+    conn, now: datetime, trained_models: dict, stale_ride_count: int, context_coverage_metrics: dict | None = None,
+) -> str:
+    """Record only aggregate validation metadata for a reproducible scoring run.
+
+    context_coverage_metrics (see serving_context_coverage) is stored as
+    contextCoverage, so a failing date-context sync shows up run by run.
+    """
     cv_maes = [float(model.cv_mae_minutes) for model in trained_models.values() if model.model is not None]
     metrics = {
         "rideModelCount": len(trained_models),
         "xgboostModelCount": len(cv_maes),
         "meanCvMae": round(float(np.mean(cv_maes)), 3) if cv_maes else None,
         "staleRideCount": stale_ride_count,
+        "contextCoverage": context_coverage_metrics,
     }
     return insert_model_run(conn, now, MODEL_VERSION, FEATURE_VERSION, metrics)
 
@@ -824,12 +844,46 @@ def load_eligible_history(conn) -> list[RideHistory]:
 
 
 def attach_training_contexts(conn, history: list[RideHistory]) -> list[RideHistory]:
-    """Each record's DateContext for its park and park date; a missing one is the default."""
-    contexts = fetch_date_contexts(conn, [(r.park_id, r.recorded_at) for r in history])
-    return [
-        r.model_copy(update={"context": contexts.get((r.park_id, park_date_key(r.recorded_at)), DateContext())})
-        for r in history
-    ]
+    """Each record's context: the stored tier and event, and the observed weather of its park date.
+
+    Unknown values stay None (NaN features). Stored DateContext weather is not
+    used for training: for past dates it is a forecast or climatology, not what
+    happened.
+    """
+    if not history:
+        return []
+    stored = fetch_date_contexts(conn, [(r.park_id, r.recorded_at) for r in history])
+    park_dates = [as_utc(r.recorded_at).astimezone(PARK_TZ).date() for r in history]
+    observed = fetch_weather_observations(conn, min(park_dates), max(park_dates))
+    # One shared context per (park, date) instead of one per record: ~370k records cover ~1k such keys.
+    contexts = {
+        key: training_context(stored.get((key[0], key[1].isoformat())), observed.get(key[1]))
+        for key in {(r.park_id, day) for r, day in zip(history, park_dates)}
+    }
+    return [r.model_copy(update={"context": contexts[(r.park_id, day)]}) for r, day in zip(history, park_dates)]
+
+
+def serving_context_coverage(
+    date_contexts: dict[tuple[int, str], DateContext],
+    park_ids: set[int],
+    slots: list[datetime],
+    now: datetime,
+) -> dict:
+    """Known tier and weather over each park's slots in the next SERVING_COVERAGE_DAYS park days."""
+    last_day = issue_date_of(now) + timedelta(days=SERVING_COVERAGE_DAYS - 1)
+    near = [s for s in slots if as_utc(s).astimezone(PARK_TZ).date() <= last_day]
+    return context_coverage(date_contexts.get((park_id, park_date_key(s))) for park_id in sorted(park_ids) for s in near)
+
+
+def warn_on_low_serving_coverage(coverage: dict) -> None:
+    shortfalls = coverage_shortfalls(coverage)
+    if shortfalls:
+        logger.warning(
+            "Date context is missing for the next %d days (%s known share: %s over %d slots); "
+            "is the sync-date-context workflow failing?",
+            SERVING_COVERAGE_DAYS, "/".join(shortfalls),
+            {field: coverage[field] for field in shortfalls}, coverage["n"],
+        )
 
 
 def generate_forecasts(conn, now: datetime, days: int) -> int:
@@ -896,7 +950,6 @@ def generate_forecasts(conn, now: datetime, days: int) -> int:
             "collection may be down. Refusing to report success"
         )
     logger.info("Trained %d ride models", len(trained_models))
-    model_run_id = create_model_run(conn, now, trained_models, len(stale_keys))
 
     ride_meta: dict[tuple[int, int], dict] = {}
     for r in history:
@@ -910,6 +963,12 @@ def generate_forecasts(conn, now: datetime, days: int) -> int:
         conn,
         [(park_id, slot) for park_id, _ in ride_keys for slot in slots],
     )
+    coverage = {
+        "training": context_coverage(r.context for r in history),
+        "serving": serving_context_coverage(date_contexts, {park_id for park_id, _ in ride_keys}, slots, now),
+    }
+    warn_on_low_serving_coverage(coverage["serving"])
+    model_run_id = create_model_run(conn, now, trained_models, len(stale_keys), coverage)
     lag_map = build_prediction_lag_features(
         conn, ride_keys, slots, cross_ride_profile
     )

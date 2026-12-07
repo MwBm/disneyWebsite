@@ -23,6 +23,7 @@ import pytest
 APP_TABLES = (
     "WaitTimeRecord", "DailyForecast", "HourlyWaitSummary", "CollectRun", "DateContext",
     "RideCatalog", "ModelRun", "ParkDayForecast", "RideDayForecast", "ForecastEvaluation",
+    "WeatherObservation",
 )
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 

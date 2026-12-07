@@ -40,6 +40,10 @@ export type DateScheduleInfo = {
   date: string;
   tier: number;
   specialEvent: string | null;
+  /** Raw values behind the tier, stored so they can be used directly later. */
+  openingTime: Date | null;
+  closingTime: Date | null;
+  llmpPriceCents: number | null;
 };
 
 export type ParkDateScheduleInfo = DateScheduleInfo & { parkId: ParkId };
@@ -56,19 +60,23 @@ async function fetchScheduleForPark(
 
   const byDate = new Map<
     string,
-    { hours: number | null; llmpCents: number | null; specialEvent: string | null }
+    {
+      openingTime: Date | null;
+      closingTime: Date | null;
+      llmpCents: number | null;
+      specialEvent: string | null;
+    }
   >();
 
   for (const entry of data.schedule ?? []) {
     if (!byDate.has(entry.date)) {
-      byDate.set(entry.date, { hours: null, llmpCents: null, specialEvent: null });
+      byDate.set(entry.date, { openingTime: null, closingTime: null, llmpCents: null, specialEvent: null });
     }
     const info = byDate.get(entry.date)!;
 
     if (entry.type === "OPERATING" && entry.openingTime && entry.closingTime) {
-      info.hours =
-        (new Date(entry.closingTime).getTime() - new Date(entry.openingTime).getTime()) /
-        3_600_000;
+      info.openingTime = new Date(entry.openingTime);
+      info.closingTime = new Date(entry.closingTime);
       for (const p of entry.purchases ?? []) {
         if (p.id === "lightninglanemultipass_330339") {
           info.llmpCents = p.price.amount;
@@ -80,16 +88,25 @@ async function fetchScheduleForPark(
     }
   }
 
-  return Array.from(byDate.entries()).map(([date, info]) => ({
-    date,
-    tier:
-      info.llmpCents !== null
-        ? llmpCentsToTier(info.llmpCents)
-        : info.hours !== null
-          ? parkHoursToTier(info.hours)
-          : 2,
-    specialEvent: info.specialEvent,
-  }));
+  return Array.from(byDate.entries()).map(([date, info]) => {
+    const hours =
+      info.openingTime && info.closingTime
+        ? (info.closingTime.getTime() - info.openingTime.getTime()) / 3_600_000
+        : null;
+    return {
+      date,
+      tier:
+        info.llmpCents !== null
+          ? llmpCentsToTier(info.llmpCents)
+          : hours !== null
+            ? parkHoursToTier(hours)
+            : 2,
+      specialEvent: info.specialEvent,
+      openingTime: info.openingTime,
+      closingTime: info.closingTime,
+      llmpPriceCents: info.llmpCents,
+    };
+  });
 }
 
 /** Disneyland schedule retained as the simple public helper used by callers/tests. */

@@ -13,6 +13,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
+import httpx
 import psycopg
 
 logger = logging.getLogger(__name__)
@@ -201,3 +202,40 @@ def run_logged_job(job: str, work: Callable[[psycopg.Connection], int]) -> int:
     except Exception as log_exc:
         logger.error("Failed to log the failure to CollectRun: %s", log_exc)
     return 1
+
+
+# Outbound HTTP (Queue-Times, Open-Meteo): bounded retries for transient failures.
+FETCH_ATTEMPTS = 3
+FETCH_RETRY_BASE_SECONDS = 1.0
+FETCH_TIMEOUT_SECONDS = 20.0
+RETRYABLE_HTTP_STATUS_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
+
+
+def get_json_with_retries(url: str, label: str):
+    """GET `url` and return its JSON, retrying transport errors and retryable statuses.
+
+    Other HTTP errors raise at once; the last error raises after FETCH_ATTEMPTS.
+    `label` names the service in the retry warnings.
+    """
+    for attempt in range(1, FETCH_ATTEMPTS + 1):
+        try:
+            res = httpx.get(url, timeout=FETCH_TIMEOUT_SECONDS)
+            res.raise_for_status()
+            return res.json()
+        except httpx.HTTPStatusError as exc:
+            retryable = exc.response.status_code in RETRYABLE_HTTP_STATUS_CODES
+            error: Exception = exc
+        except httpx.TransportError as exc:
+            retryable = True
+            error = exc
+
+        if not retryable or attempt == FETCH_ATTEMPTS:
+            raise error
+        delay = FETCH_RETRY_BASE_SECONDS * (2 ** (attempt - 1))
+        logger.warning(
+            "%s request %s attempt %d/%d failed: %s; retrying in %.1fs",
+            label, url, attempt, FETCH_ATTEMPTS, error, delay,
+        )
+        time.sleep(delay)
+
+    raise AssertionError("unreachable")

@@ -56,7 +56,8 @@ Mocking `prisma.$queryRaw` from a route test does not work: every raw query goes
 | Open-Meteo parsing + climatological fallback | `tests/lib/weather.test.ts` |
 | queue-times.com parsing, exclusions, failure modes | `tests/lib/queue-times.test.ts` |
 | Chat system prompt, missing-key guard, narration prompt | `tests/lib/groq.test.ts` |
-| ThemeParks.wiki tiers, holiday + school-break calendar, `syncDateContext` | `tests/lib/date-context.test.ts` |
+| ThemeParks.wiki tiers and raw schedule values, holiday + school-break calendar, `syncDateContext` | `tests/lib/date-context.test.ts` |
+| `calendar-dates.json` is current with `calendar.ts`; `buildCalendarDates` | `tests/lib/calendar-dates.test.ts` |
 | Park-local date/time conversion | `tests/lib/park-time.test.ts` |
 | Monthly crowd aggregation, per-date score, ML → historical resolution; `resolveDayForecast` fallback policy, park scoping and error propagation | `tests/lib/forecast.test.ts` |
 | Forecast query parameters + number coercion | `tests/lib/forecast-queries.test.ts` |
@@ -116,6 +117,9 @@ Marked `integration` and deselected by default (`pytest.ini`). `conftest.py` pro
 - views run with `security_invoker`, the Data API roles cannot read `HourlyWait`, and a grant on the view alone exposes nothing;
 - `issue_evaluations` and `backfill_evaluations` (`test_evaluations_db.py`): park-day horizons around UTC midnight and DST, in-place reissue, open-sample actuals across raw and archived hours with no retention cap, closed-all-day NULLs, per-park actuals, never rewriting a filled row;
 - the backtest's in-memory lag lookup equals the database lookup;
+- `WeatherObservation` (`test_weather_db.py`): round trip by park date, a refetch replacing values and `fetchedAt`, an inclusive range; training contexts joined on each record's Pacific date and park;
+- `train.main()` stores observed weather and records `contextCoverage`, and still succeeds when the archive is down;
+- `WeatherObservation` is closed to the Data API, stays revoked even if default grants come back, and RLS hides rows if a grant is added; the new `DateContext` schedule columns are nullable;
 - the backtest's production replay (`test_backtest_db.py`): runs picked by Pacific issue date and model version, the origin equal to the stored millisecond `trainingCutoff`, evaluation rows read back with park dates, horizons and NULL actuals, the full `--origins production` CLI pairing a prediction while writing nothing, and the snapshot transaction refusing writes;
 - migration backfills applied to pre-existing rows;
 - the Data API lockdown under Supabase-like grants;
@@ -153,13 +157,17 @@ python -m pytest tests/test_model.py -v
 
 `fake_db` routes every `common.connect()` to a recording `FakeConnection`, including in modules that imported `connect` by name, and makes the real `psycopg.connect` raise. Tests assert on the exact SQL run, commits and rollbacks, and `fake_db.collect_runs()`.
 
+`no_real_http` (autouse, every test including integration) replaces `httpx.get` with one that raises `NetworkBlocked`. That is not an httpx error, so code that tolerates network failures can't swallow an unstubbed fetch. `open_meteo` serves archive responses from `.days` (`{date: (high, low, precip)}`), or fails every request with `.status`, and records each request's query.
+
 ### `tests/test_model.py`
 - The feature vector is **23 named features**; tests reference `FEATURE_NAMES` entries, never positional indices
 - Walk-forward CV: multiple folds, every validation index strictly after its training set, expanding training windows, graceful degradation on tiny input
 - Zero folds never report confidence 1.0; they fall back to `FALLBACK_CONFIDENCE`
 - Rides below `MIN_SAMPLES` (200) use the hour-mean fallback at confidence 0.3
 - Crowd score stays within 0–100 for all inputs, including extremes
-- Weather defaults: `temp_high` 75.0, `is_rainy` 0.0
+- Unknown context is `NaN` for tier, special event and every weather feature, with or without a `DateContext`; a known "no event" and tier 0 are 0.0; `temp_range` is `NaN` if either temperature is unknown
+- Holiday and school break come from the Pacific date (Thanksgiving evening in UTC is still a holiday); rain is derived at the shared 2.5 mm threshold, boundaries included
+- `DateContext` rejects the removed `is_holiday`, `is_school_break` and `is_rainy` fields
 - `predict_for_ride`: empty slots return `[]`; mismatched lengths raise
 - End-to-end train → predict → crowd score through the file's own `predict_for_date` helper
 - Historical calibration maps its P50/P75/P90 anchors to 50/75/90; sparse history uses the config fallback and partial ride coverage does not lower the score
@@ -178,6 +186,28 @@ python -m pytest tests/test_model.py -v
 - **Train/serve skew**: `compute_cross_ride_profile` imputes `pct_rides_open` from the training mean for that park hour, not a constant 1.0
 - Headliner resolution: explicit config wins; otherwise the top quartile by mean wait, ignoring closed records
 - `PARK_CLOSED_LOCAL_HOURS` matches `FORECAST_FIRST_LOCAL_HOUR` in `src/lib/forecast-queries.ts`
+- `fetch_date_contexts`: a NULL tier or weather stays unknown; a row makes "no event" known
+- `attach_training_contexts`: stored tier with **observed** weather (the stored forecast is ignored), joined on the Pacific date; no history reads nothing
+
+### `tests/test_calendar_dates.py`
+- `calendar-dates.json` covers the oldest history and today plus two years, sorted and unique
+- Known holidays and school-break edges; a date outside the generated years raises
+
+### `tests/test_weather.py`
+- The config matches `weather-config.json`; normals must cover 12 months
+- Archive client: Pacific days in °F and mm, unfilled days skipped, ragged columns rejected, one request per calendar year, 400 not retried, 503 retried then raised
+- `WeatherObservation` upsert (midnight-UTC keys, conflict update, nothing to write runs nothing) and inclusive reads
+- `refresh_recent_observations`: the 10 Pacific days before today; survives network and malformed responses, but not programming errors
+- Backfill CLI: complete days only, defaults to yesterday in Pacific time, rejects an end before the start, needs a database URL
+
+### `tests/test_date_context.py`
+- `with_weather` keeps the stored tier and event and never the stored forecast; no row means unknown tier and event
+- `context_as_of`: observed weather up to 16 days ahead (inclusive), climatology of the target month beyond, unknown without an observation; a target before the issue date raises
+- Coverage shares, empty input, and shortfalls at the 90% threshold
+
+### `tests/test_context_coverage.py`
+- `generate_forecasts` records `contextCoverage`: the next 7 park days of slots only, both shares; full context is quiet, none or missing weather warns, context beyond the week doesn't count
+- Training coverage counts observed weather, not stored forecasts
 
 ### `tests/test_stale_rides.py`
 - `staleRideDays` comes from `ride-config.json` and must be a positive integer (rejects 0, negatives, floats, strings, `true`, missing)
@@ -222,10 +252,12 @@ python -m pytest tests/test_model.py -v
   - the recorded summary counts only rows with an actual;
   - `prediction_fidelity` pairs the same run, park, ride and park date, takes production's horizon, accepts a naive UTC cutoff, and pairs nothing for scheduled-time origins.
 - CLI: defaults to daily nightly origins, refuses `--every` with `--origins production` and unknown sources; the report names its origin source and shows `—` where a horizon has no numbers.
+- Slot contexts as of the issue date: observed weather one day out, climatology at 28 days, stored tier kept; nothing known is an empty context. `use_weather=False` strips weather from training rows and slots. `--model-version` reaches the production-origins query; the report says when weather was off.
 
 ### `tests/test_train.py`
 - `train.main()` exits non-zero without `DATABASE_URL` / `DIRECT_URL`
 - `build_forecast_slots(days=30)` spans exactly 30 Pacific calendar days; the 06:17 UTC run covers tonight plus 29 full days
+- Observed weather for the 10 Pacific days before today is upserted and committed before `generate_forecasts` opens its snapshot, and counted in the run's rows; an archive outage (400 or 503) is logged and the forecasts still succeed
 
 ### `tests/test_archive_main.py`
 - Hour-truncated raw cutoff, forecast cutoff, statement shape (two counts, never rows), run logging

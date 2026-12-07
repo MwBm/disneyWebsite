@@ -143,7 +143,7 @@ def _seed_training_data(pg, now):
         )
 
 
-def test_train_writes_the_full_window_and_reruns_upsert_in_place(pg):
+def test_train_writes_the_full_window_and_reruns_upsert_in_place(pg, open_meteo):
     now = datetime.now(timezone.utc)
     _seed_training_data(pg, now)
 
@@ -164,7 +164,7 @@ def test_train_writes_the_full_window_and_reruns_upsert_in_place(pg):
     assert runs[0][1] == first_count
 
 
-def test_train_deactivates_a_stale_ride_and_writes_it_no_forecast(pg):
+def test_train_deactivates_a_stale_ride_and_writes_it_no_forecast(pg, open_meteo):
     now = datetime.now(timezone.utc)
     _seed_training_data(pg, now)
     # Ride 3 was open for two weeks, then closed for refurbishment 10 days ago.
@@ -190,7 +190,7 @@ def test_train_deactivates_a_stale_ride_and_writes_it_no_forecast(pg):
     assert metrics["staleRideCount"] == 1
 
 
-def test_train_records_the_seasonal_naive_baseline_beside_the_model(pg):
+def test_train_records_the_seasonal_naive_baseline_beside_the_model(pg, open_meteo):
     from baseline import BASELINE_VERSION
 
     now = datetime.now(timezone.utc)
@@ -429,3 +429,37 @@ def test_fetch_status_only_counts_successful_train_runs(pg):
         datetime(2026, 10, 12, 6, 30),
         datetime(2026, 8, 20, 12, 0),
     )
+
+
+def test_train_stores_observed_weather_and_trains_on_it(pg, open_meteo):
+    now = datetime.now(timezone.utc)
+    _seed_training_data(pg, now)
+    today = now.astimezone(PT).date()
+    yesterday, older = today - timedelta(days=1), today - timedelta(days=3)
+    open_meteo.days = {yesterday: (66.0, 48.0, 0.0), older: (58.0, 45.0, 7.5)}
+
+    assert train.main() == 0
+
+    stored = pg.execute(
+        'SELECT date::date, "tempHigh", "tempLow", "precipMm", source FROM "WeatherObservation" ORDER BY date'
+    ).fetchall()
+    assert stored == [(older, 58.0, 45.0, 7.5, "open-meteo-archive"), (yesterday, 66.0, 48.0, 0.0, "open-meteo-archive")]
+    [metrics] = pg.execute(
+        'SELECT metrics FROM "ModelRun" WHERE version = %s', (pipeline.MODEL_VERSION,)
+    ).fetchone()
+    coverage = metrics["contextCoverage"]
+    # History: ride 1 has 29 raw days and 29 archived days, ride 2 has 2 raw days, 15 hours each (900 rows).
+    # Observed weather covers ride 1 on both seeded days and ride 2 on yesterday only: 45 rows.
+    assert coverage["training"]["weather"] == pytest.approx(45 / 900, abs=1e-4)
+    assert coverage["training"]["tier"] == 1.0
+    assert coverage["serving"]["tier"] == 1.0 and coverage["serving"]["weather"] == 1.0
+
+
+def test_train_succeeds_when_the_weather_archive_is_down(pg, open_meteo):
+    _seed_training_data(pg, datetime.now(timezone.utc))
+    open_meteo.status = 503
+
+    assert train.main() == 0
+
+    assert _count(pg, "WeatherObservation") == 0
+    assert _count(pg, "DailyForecast") > 0

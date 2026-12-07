@@ -9,8 +9,10 @@ import xgboost as xgb
 from datetime import datetime
 from sklearn.model_selection import TimeSeriesSplit
 
+import calendar_dates
 from common import PARK_TZ, as_utc
 from schemas import DateContext, LagFeatures, RideForecast, RideHistory
+from weather import RAINY_PRECIP_MM
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +77,15 @@ def _park_time(dt: datetime) -> datetime:
     return as_utc(dt).astimezone(PARK_TZ)
 
 
+NAN = float("nan")
+EXTREME_HEAT_F = 95.0
+
+
+def _known(value) -> float:
+    """A context value as a feature: NaN when unknown, never a stand-in default."""
+    return NAN if value is None else float(value)
+
+
 def _extract_features(
     dt: datetime,
     context: Optional[DateContext] = None,
@@ -87,17 +98,18 @@ def _extract_features(
     month = float(park_dt.month)
     is_weekend = 1.0 if park_dt.weekday() >= 5 else 0.0
 
-    tier = float(context.tier) if context else 0.0
-    has_special_event = 1.0 if context and context.has_special_event else 0.0
-    is_holiday = 1.0 if context and context.is_holiday else 0.0
-    is_school_break = 1.0 if context and context.is_school_break else 0.0
+    context = context or DateContext()
+    park_date = park_dt.date()
+    tier = _known(context.tier)
+    has_special_event = _known(context.has_special_event)
+    is_holiday = 1.0 if calendar_dates.is_holiday(park_date) else 0.0
+    is_school_break = 1.0 if calendar_dates.is_school_break(park_date) else 0.0
 
-    temp_high = float(context.temp_high) if context and context.temp_high is not None else 75.0
-    temp_low = float(context.temp_low) if context and context.temp_low is not None else 55.0
-    temp_range = temp_high - temp_low
-    is_rainy = 1.0 if context and context.is_rainy else 0.0
-    precip_mm = float(context.precip_mm) if context else 0.0
-    is_extreme_heat = 1.0 if temp_high > 95.0 else 0.0
+    temp_high = _known(context.temp_high)
+    temp_range = temp_high - _known(context.temp_low)  # NaN when either is unknown
+    precip_mm = _known(context.precip_mm)
+    is_rainy = NAN if context.precip_mm is None else float(context.precip_mm >= RAINY_PRECIP_MM)
+    is_extreme_heat = NAN if context.temp_high is None else float(context.temp_high > EXTREME_HEAT_F)
 
     lag = lag or LagFeatures()
     values = {

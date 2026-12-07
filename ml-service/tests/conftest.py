@@ -8,7 +8,10 @@ statement. The orchestration tests and the egress guard depend on that.
 """
 
 from dataclasses import dataclass, field
+from datetime import date, timedelta
+from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import pytest
 
 import common
@@ -161,3 +164,53 @@ def fake_db(monkeypatch) -> FakeDatabase:
 
     monkeypatch.setattr(psycopg, "connect", refuse)
     return db
+
+
+class NetworkBlocked(RuntimeError):
+    """A test reached for the real network; stub the call (see open_meteo) instead."""
+
+
+@pytest.fixture(autouse=True)
+def no_real_http(monkeypatch):
+    """No test may call a real HTTP service. Tests that fetch replace httpx.get themselves.
+
+    NetworkBlocked is not an httpx error, so code that tolerates network
+    failures (refresh_recent_observations) cannot swallow it: an unstubbed
+    fetch fails the test.
+    """
+    def blocked(url, *args, **kwargs):
+        raise NetworkBlocked(f"test tried to fetch {url}")
+
+    monkeypatch.setattr(httpx, "get", blocked)
+
+
+@pytest.fixture
+def open_meteo(monkeypatch):
+    """Serve Open-Meteo archive responses: set `.days` to {date: (high, low, precip)} or `.status` to fail."""
+    class FakeArchive:
+        def __init__(self):
+            self.days: dict = {}
+            self.status = 200
+            self.requests: list[dict] = []
+
+        def get(self, url, timeout):
+            query = {k: v[0] for k, v in parse_qs(urlsplit(url).query).items()}
+            self.requests.append(query)
+            request = httpx.Request("GET", url)
+            if self.status != 200:
+                return httpx.Response(self.status, request=request)
+            start, end = date.fromisoformat(query["start_date"]), date.fromisoformat(query["end_date"])
+            days = [start + timedelta(days=i) for i in range((end - start).days + 1)]
+            values = [self.days.get(d, (None, None, None)) for d in days]
+            body = {"daily": {
+                "time": [d.isoformat() for d in days],
+                "temperature_2m_max": [v[0] for v in values],
+                "temperature_2m_min": [v[1] for v in values],
+                "precipitation_sum": [v[2] for v in values],
+            }}
+            return httpx.Response(200, json=body, request=request)
+
+    archive = FakeArchive()
+    monkeypatch.setattr(common, "FETCH_RETRY_BASE_SECONDS", 0)
+    monkeypatch.setattr(httpx, "get", archive.get)
+    return archive

@@ -1,6 +1,6 @@
 import { prisma } from "./db";
 import { isHolidayDate, isSchoolBreakDate } from "./calendar";
-import { fetchWeatherForecast, climatologicalWeather, WeatherDay } from "./weather";
+import { FORECAST_HORIZON_DAYS, fetchWeatherForecast, climatologicalWeather, WeatherDay } from "./weather";
 import { fetchParkDateSchedules } from "./park-schedule";
 import { mapWithConcurrency } from "./concurrency";
 import { addParkDays, dateContextDate, parkDateKey } from "./park-time";
@@ -46,7 +46,7 @@ export async function syncDateContext(
 
   if (toSync.length === 0) return { synced: 0, skipped: schedule.length };
 
-  const forecastCutoff = addParkDays(startDate, 16);
+  const forecastCutoff = addParkDays(startDate, FORECAST_HORIZON_DAYS);
   const forecastEnd = toSync.some((s) => s.date <= forecastCutoff)
     ? forecastCutoff < endDate ? forecastCutoff : endDate
     : null;
@@ -66,36 +66,26 @@ export async function syncDateContext(
       const isHoliday = isHolidayDate(d);
       const isSchoolBreak = isSchoolBreakDate(d);
       const weather = weatherMap.get(s.date) ?? climatologicalWeather(s.date);
+      const fields = {
+        tier: s.tier,
+        specialEvent: s.specialEvent,
+        openingTime: s.openingTime,
+        closingTime: s.closingTime,
+        llmpPriceCents: s.llmpPriceCents,
+        isHoliday,
+        isSchoolBreak,
+        tierFetchedAt: fetchedAt,
+        tierSource: "themeparks-wiki",
+        tempHigh: weather.tempHigh,
+        tempLow: weather.tempLow,
+        precipMm: weather.precipMm,
+        isRainy: weather.isRainy,
+        weatherFetchedAt: fetchedAt,
+      };
       return prisma.dateContext.upsert({
         where: { parkId_date: { parkId: s.parkId, date: d } },
-        update: {
-          tier: s.tier,
-          specialEvent: s.specialEvent,
-          isHoliday,
-          isSchoolBreak,
-          tierFetchedAt: fetchedAt,
-          tierSource: "themeparks-wiki",
-          tempHigh: weather.tempHigh,
-          tempLow: weather.tempLow,
-          precipMm: weather.precipMm,
-          isRainy: weather.isRainy,
-          weatherFetchedAt: fetchedAt,
-        },
-        create: {
-          parkId: s.parkId,
-          date: d,
-          tier: s.tier,
-          specialEvent: s.specialEvent,
-          isHoliday,
-          isSchoolBreak,
-          tierFetchedAt: fetchedAt,
-          tierSource: "themeparks-wiki",
-          tempHigh: weather.tempHigh,
-          tempLow: weather.tempLow,
-          precipMm: weather.precipMm,
-          isRainy: weather.isRainy,
-          weatherFetchedAt: fetchedAt,
-        },
+        update: fields,
+        create: { parkId: s.parkId, date: d, ...fields },
       });
   });
 

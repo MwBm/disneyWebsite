@@ -1,0 +1,21 @@
+{
+  "_comment": "Anaheim weather constants shared by src/lib/weather.ts and ml-service/weather.py. Monthly normals: NOAA 30-year means (°F high, °F low, precip mm/day), used beyond forecastHorizonDays.",
+  "latitude": 33.8366,
+  "longitude": -117.9143,
+  "forecastHorizonDays": 16,
+  "rainyPrecipMm": 2.5,
+  "monthlyNormals": {
+    "1":  { "tempHigh": 68, "tempLow": 48, "precipMm": 2.5 },
+    "2":  { "tempHigh": 69, "tempLow": 49, "precipMm": 2.5 },
+    "3":  { "tempHigh": 72, "tempLow": 52, "precipMm": 1.5 },
+    "4":  { "tempHigh": 76, "tempLow": 55, "precipMm": 0.5 },
+    "5":  { "tempHigh": 80, "tempLow": 60, "precipMm": 0.1 },
+    "6":  { "tempHigh": 86, "tempLow": 64, "precipMm": 0.0 },
+    "7":  { "tempHigh": 93, "tempLow": 69, "precipMm": 0.0 },
+    "8":  { "tempHigh": 93, "tempLow": 70, "precipMm": 0.1 },
+    "9":  { "tempHigh": 89, "tempLow": 67, "precipMm": 0.3 },
+    "10": { "tempHigh": 81, "tempLow": 61, "precipMm": 0.5 },
+    "11": { "tempHigh": 73, "tempLow": 53, "precipMm": 1.5 },
+    "12": { "tempHigh": 67, "tempLow": 47, "precipMm": 2.0 }
+  }
+}

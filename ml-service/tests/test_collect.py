@@ -40,7 +40,7 @@ def queue_times(monkeypatch):
     """Serve PAYLOADS for every park; tests can overwrite entries to break one."""
     payloads = {url: dict(body) for url, body in PAYLOADS.items()}
     monkeypatch.setattr(collect, "_load_park_configs", lambda: PARKS)
-    monkeypatch.setattr(collect, "FETCH_RETRY_BASE_SECONDS", 0)
+    monkeypatch.setattr(common, "FETCH_RETRY_BASE_SECONDS", 0)
 
     def fake_get(url, timeout):
         body = payloads[url]
@@ -48,7 +48,7 @@ def queue_times(monkeypatch):
             return httpx.Response(body, request=httpx.Request("GET", url))
         return httpx.Response(200, json=body, request=httpx.Request("GET", url))
 
-    monkeypatch.setattr(collect.httpx, "get", fake_get)
+    monkeypatch.setattr(httpx, "get", fake_get)
     return payloads
 
 
@@ -94,7 +94,7 @@ def test_fetch_live_rides_raises_on_an_http_error(queue_times):
 
 def test_fetch_live_rides_retries_a_transient_transport_error(monkeypatch, queue_times):
     url = PARKS[0]["queueTimesUrl"]
-    original_get = collect.httpx.get
+    original_get = httpx.get
     attempts = 0
 
     def flaky_get(requested_url, timeout):
@@ -104,7 +104,7 @@ def test_fetch_live_rides_retries_a_transient_transport_error(monkeypatch, queue
             raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
         return original_get(requested_url, timeout)
 
-    monkeypatch.setattr(collect.httpx, "get", flaky_get)
+    monkeypatch.setattr(httpx, "get", flaky_get)
 
     assert len(fetch_live_rides()) == 3
     assert attempts == 3  # retry once for park one, then fetch park two

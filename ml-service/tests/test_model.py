@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import numpy as np
 import pytest
 from datetime import datetime, timedelta, timezone
 
@@ -143,7 +144,7 @@ def test_empty_rides_returns_zero_crowd():
 def test_predict_with_date_context_stays_in_range():
     records = _make_records(1, 50, base_wait=40)
     target = datetime(2026, 7, 4, 14, 0, tzinfo=timezone.utc)
-    ctx = DateContext(tier=5, has_special_event=True, is_holiday=True, is_school_break=True)
+    ctx = DateContext(tier=5, has_special_event=True)  # Jul 4: holiday and school break by date
     forecasts, crowd_score = predict_for_date(records, target, ctx)
 
     assert len(forecasts) == 1
@@ -164,7 +165,7 @@ def test_predict_without_context_backward_compatible():
 def test_predict_with_weather_context():
     records = _make_records(1, 50, base_wait=40)
     target = datetime(2026, 8, 1, 14, 0, tzinfo=timezone.utc)
-    ctx = DateContext(tier=3, is_holiday=False, temp_high=105.0, is_rainy=False)
+    ctx = DateContext(tier=3, temp_high=105.0, temp_low=75.0, precip_mm=0.0)
     forecasts, crowd_score = predict_for_date(records, target, ctx)
     assert 0 <= forecasts[0].predicted_wait <= 300
     assert 0 <= crowd_score <= 100
@@ -173,7 +174,7 @@ def test_predict_with_weather_context():
 def test_predict_rainy_day_stays_in_range():
     records = _make_records(1, 50, base_wait=40)
     target = datetime(2026, 12, 25, 14, 0, tzinfo=timezone.utc)
-    ctx = DateContext(tier=5, is_holiday=True, temp_high=58.0, is_rainy=True, precip_mm=12.0)
+    ctx = DateContext(tier=5, temp_high=58.0, temp_low=48.0, precip_mm=12.0)
     _, crowd_score = predict_for_date(records, target, ctx)
     assert 0 <= crowd_score <= 100
 
@@ -200,23 +201,60 @@ def test_month_weekday_interaction():
     assert _feat("month_x_weekday", dt) == pytest.approx(6.0 * 4.0)
 
 
-def test_month_school_break_interaction():
+def test_school_break_comes_from_the_date_even_without_context():
+    # Jul 15 is in summer break; no DateContext row is needed to know that.
     dt = datetime(2026, 7, 15, 19, 0, tzinfo=timezone.utc)
-    ctx = DateContext(is_school_break=True)
-    assert _feat("month_x_school_break", dt, ctx) == pytest.approx(7.0 * 1.0)
+    assert _feat("is_school_break", dt) == 1.0
+    assert _feat("month_x_school_break", dt) == pytest.approx(7.0 * 1.0)
 
 
-def test_month_school_break_zero_without_context():
-    dt = datetime(2026, 7, 15, 19, 0, tzinfo=timezone.utc)
-    assert _feat("month_x_school_break", dt) == pytest.approx(0.0)
+def test_an_ordinary_school_day_has_no_break():
+    dt = datetime(2026, 10, 14, 19, 0, tzinfo=timezone.utc)
+    assert _feat("is_school_break", dt) == 0.0
+    assert _feat("month_x_school_break", dt) == 0.0
 
 
-def test_weather_features_defaults():
+def test_holiday_comes_from_the_pacific_date_not_the_utc_date():
+    # 2026-11-27 02:00 UTC is still Thanksgiving evening (Nov 26) in Anaheim.
+    assert _feat("is_holiday", datetime(2026, 11, 27, 2, 0, tzinfo=timezone.utc)) == 1.0
+    assert _feat("is_holiday", datetime(2026, 11, 27, 19, 0, tzinfo=timezone.utc)) == 0.0
+
+
+UNKNOWN_CONTEXT_FEATURES = (
+    "tier", "has_special_event", "temp_high", "temp_range", "is_rainy", "precip_mm", "is_extreme_heat",
+)
+
+
+@pytest.mark.parametrize("name", UNKNOWN_CONTEXT_FEATURES)
+def test_unknown_context_is_nan_never_a_default(name):
     dt = datetime(2026, 6, 15, 19, 0, tzinfo=timezone.utc)
-    assert _feat("temp_high", dt) == pytest.approx(75.0)
-    assert _feat("is_rainy", dt) == pytest.approx(0.0)
-    assert _feat("precip_mm", dt) == pytest.approx(0.0)
-    assert _feat("is_extreme_heat", dt) == pytest.approx(0.0)
+    assert np.isnan(_feat(name, dt))
+    assert np.isnan(_feat(name, dt, DateContext()))
+
+
+def test_a_known_false_special_event_is_zero_not_nan():
+    dt = datetime(2026, 6, 15, 19, 0, tzinfo=timezone.utc)
+    assert _feat("has_special_event", dt, DateContext(has_special_event=False)) == 0.0
+    assert _feat("tier", dt, DateContext(tier=0)) == 0.0
+
+
+def test_temp_range_is_nan_when_either_temperature_is_unknown():
+    dt = datetime(2026, 6, 15, 19, 0, tzinfo=timezone.utc)
+    assert np.isnan(_feat("temp_range", dt, DateContext(temp_high=80.0)))
+    assert np.isnan(_feat("temp_range", dt, DateContext(temp_low=60.0)))
+
+
+@pytest.mark.parametrize("precip, rainy", [(0.0, 0.0), (2.49, 0.0), (2.5, 1.0), (12.0, 1.0)])
+def test_rain_is_derived_from_precipitation_at_the_shared_threshold(precip, rainy):
+    dt = datetime(2026, 12, 1, 19, 0, tzinfo=timezone.utc)
+    assert _feat("is_rainy", dt, DateContext(precip_mm=precip)) == rainy
+
+
+def test_removed_context_fields_are_rejected():
+    with pytest.raises(ValueError):
+        DateContext(is_holiday=True)
+    with pytest.raises(ValueError):
+        DateContext(is_rainy=True)
 
 
 def test_extreme_heat_flag():
@@ -236,7 +274,7 @@ def test_temp_range_feature():
 
 def test_precip_mm_feature():
     dt = datetime(2026, 12, 1, 19, 0, tzinfo=timezone.utc)
-    ctx = DateContext(precip_mm=5.5, is_rainy=True)
+    ctx = DateContext(precip_mm=5.5)
     assert _feat("precip_mm", dt, ctx) == pytest.approx(5.5)
 
 

@@ -38,9 +38,11 @@ import numpy as np
 
 from baseline import BASELINE_LOOKBACK_DAYS, HourlyWaits, baseline_slot_predictions, fetch_hourly_waits, issue_date_of
 from common import PARK_TZ, as_utc, connect, database_url_from_env, park_date_key, park_hour
+from date_context import context_as_of, with_weather
 from model import predict_for_ride, resolve_headliner_ids, train_ride_models
 from pipeline import (
     EVALUATION_HORIZONS,
+    FEATURE_VERSION,
     MODEL_VERSION,
     active_ride_keys,
     attach_cross_ride_features,
@@ -54,6 +56,7 @@ from pipeline import (
     serving_lag_lookup_from_history,
 )
 from schemas import DateContext, LagFeatures, RideHistory
+from weather import Weather, fetch_weather_observations
 
 logger = logging.getLogger(__name__)
 
@@ -89,12 +92,23 @@ def nightly_origins(first_issue: date, last_issue: date, every_days: int) -> lis
     return origins
 
 
+class TargetContexts(NamedTuple):
+    """What the backtest knows about target days, before applying an issue date (context_as_of)."""
+    stored: dict[tuple[int, str], DateContext]  # latest DateContext rows, by (park, park date)
+    observed: dict[date, Weather]               # WeatherObservation, by park date
+
+
+NO_TARGET_CONTEXTS = TargetContexts({}, {})
+
+
 def backtest(
     history: list[RideHistory],
-    slot_contexts: dict[tuple[int, str], DateContext],
+    targets: TargetContexts,
     waits: HourlyWaits,
     origins: list[datetime],
     horizons,
+    *,
+    use_weather: bool = True,
 ) -> list[ForecastPoint]:
     """Model and baseline predictions at every origin, for the requested horizons.
 
@@ -102,17 +116,29 @@ def backtest(
     lags read only earlier days, so enriching once and cutting per origin is
     the same as enriching each cut (tests/test_backtest_inputs.py checks it).
     Everything else that pools across records is recomputed per origin.
+
+    Each slot's context is what its origin's issue date could have known
+    (context_as_of). use_weather=False makes every weather value unknown, in
+    training and at the slots, to measure what the weather features add.
     """
     horizons = sorted(set(horizons))
     if not origins or not horizons:
         return []
+    if not use_weather:
+        history = [r.model_copy(update={"context": with_weather(r.context, None)}) for r in history]
     points: list[ForecastPoint] = []
     for origin in origins:
-        points.extend(_backtest_origin(history, slot_contexts, waits, as_utc(origin), horizons))
+        points.extend(_backtest_origin(history, targets, waits, as_utc(origin), horizons, use_weather))
     return points
 
 
-def _backtest_origin(history, slot_contexts, waits, origin, horizons) -> list[ForecastPoint]:
+def _slot_context(targets: TargetContexts, park_id: int, slot: datetime, issue_date: date, use_weather: bool):
+    day = as_utc(slot).astimezone(PARK_TZ).date()
+    context = context_as_of(targets.stored.get((park_id, day.isoformat())), targets.observed.get(day), day, issue_date)
+    return context if use_weather else with_weather(context, None)
+
+
+def _backtest_origin(history, targets, waits, origin, horizons, use_weather) -> list[ForecastPoint]:
     issue_date = issue_date_of(origin)
     cut = [r for r in history if as_utc(r.recorded_at) < origin]
     active = active_ride_keys(cut, origin)
@@ -137,7 +163,7 @@ def _backtest_origin(history, slot_contexts, waits, origin, horizons) -> list[Fo
     points = []
     for park_id, ride_id in ride_keys:
         lag_list = [lags.get((park_id, ride_id, park_date_key(s), park_hour(s)), LagFeatures()) for s in slots]
-        context_list = [slot_contexts.get((park_id, park_date_key(s))) for s in slots]
+        context_list = [_slot_context(targets, park_id, s, issue_date, use_weather) for s in slots]
         forecasts = predict_for_ride(models[(park_id, ride_id)], ride_id, slots, context_list, lag_list, park_id)
         for slot, forecast in zip(slots, forecasts):
             points.append(ForecastPoint(
@@ -317,18 +343,22 @@ PRODUCTION_EVALUATIONS_SQL = """
 """
 
 
-def fetch_production_origins(conn, first_issue: date, last_issue: date) -> list[datetime]:
-    """When each recorded run of the current model really started, for these Pacific issue dates."""
+def fetch_production_origins(
+    conn, first_issue: date, last_issue: date, model_version: str = MODEL_VERSION,
+) -> list[datetime]:
+    """When each recorded run of `model_version` really started, for these Pacific issue dates."""
     with conn.cursor() as cur:
-        cur.execute(PRODUCTION_ORIGINS_SQL, (MODEL_VERSION, first_issue, last_issue))
+        cur.execute(PRODUCTION_ORIGINS_SQL, (model_version, first_issue, last_issue))
         return [as_utc(cutoff) for (cutoff,) in cur.fetchall()]
 
 
-def fetch_production_evaluations(conn, issue_dates: list[date]) -> list[ProductionEvaluation]:
-    """Every recorded evaluation row of the current model's runs issued on these Pacific dates."""
+def fetch_production_evaluations(
+    conn, issue_dates: list[date], model_version: str = MODEL_VERSION,
+) -> list[ProductionEvaluation]:
+    """Every recorded evaluation row of `model_version`'s runs issued on these Pacific dates."""
     horizons = {bucket: horizon for horizon, bucket in EVALUATION_HORIZONS.items()}
     with conn.cursor() as cur:
-        cur.execute(PRODUCTION_EVALUATIONS_SQL, (MODEL_VERSION, issue_dates))
+        cur.execute(PRODUCTION_EVALUATIONS_SQL, (model_version, issue_dates))
         return [
             # targetDate is UTC midnight of the park date (forecast_date), so its
             # calendar date is the park date as stored.
@@ -351,8 +381,26 @@ def begin_read_only_snapshot(conn) -> None:
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
 
 
-def run(conn, origins: list[datetime], horizons, origin_source: str = "nightly") -> dict:
-    """Backtest these origins and compare them with the recorded production runs.
+def fetch_target_contexts(conn, park_ids: set[int], target_days: set[date]) -> TargetContexts:
+    if not park_ids or not target_days:
+        return NO_TARGET_CONTEXTS
+    stored = fetch_date_contexts(
+        conn,
+        [(park_id, datetime.combine(d, time(12), tzinfo=PARK_TZ)) for d in sorted(target_days) for park_id in sorted(park_ids)],
+    )
+    return TargetContexts(stored, fetch_weather_observations(conn, min(target_days), max(target_days)))
+
+
+def run(
+    conn,
+    origins: list[datetime],
+    horizons,
+    origin_source: str = "nightly",
+    *,
+    production_version: str = MODEL_VERSION,
+    use_weather: bool = True,
+) -> dict:
+    """Backtest these origins and compare them with the recorded runs of `production_version`.
 
     Call begin_read_only_snapshot first, before any other statement.
     """
@@ -362,18 +410,17 @@ def run(conn, origins: list[datetime], horizons, origin_source: str = "nightly")
 
     issue_dates = sorted({issue_date_of(o) for o in origins})
     target_days = {d + timedelta(days=h) for d in issue_dates for h in horizons}
-    slot_contexts = fetch_date_contexts(
-        conn,
-        [(park_id, datetime.combine(d, time(12), tzinfo=PARK_TZ)) for d in target_days
-         for park_id in {r.park_id for r in history}],
-    )
+    targets = fetch_target_contexts(conn, {r.park_id for r in history}, target_days)
     waits = fetch_hourly_waits(
         conn, min(issue_dates) - timedelta(days=BASELINE_LOOKBACK_DAYS), max(target_days) + timedelta(days=1)
     )
-    points = backtest(history, slot_contexts, waits, origins, horizons)
-    production_rows = fetch_production_evaluations(conn, issue_dates)
+    points = backtest(history, targets, waits, origins, horizons, use_weather=use_weather)
+    production_rows = fetch_production_evaluations(conn, issue_dates, production_version)
     return {
         "model_version": MODEL_VERSION,
+        "feature_version": FEATURE_VERSION,
+        "production_version": production_version,
+        "use_weather": use_weather,
         "origin_source": origin_source,
         "origins": [as_utc(o).isoformat() for o in origins],
         "issue_dates": [d.isoformat() for d in issue_dates],
@@ -399,10 +446,12 @@ ORIGIN_LABELS = {
 
 def format_report(report: dict) -> str:
     lines = [
-        f"Backtest of {report['model_version']} over issue dates "
+        f"Backtest of {report['model_version']} ({report['feature_version']}"
+        f"{'' if report['use_weather'] else ', weather features off'}) over issue dates "
         f"{report['issue_dates'][0]} … {report['issue_dates'][-1]} "
         f"({len(report['origins'])} origins: {ORIGIN_LABELS[report['origin_source']]})",
-        "MAE (bias) n, minutes; replay vs prod = backtest ride-day prediction minus production's, same run",
+        f"MAE (bias) n, minutes; production = recorded runs of {report['production_version']}; "
+        "replay vs prod = backtest ride-day prediction minus production's, same run",
         "",
         f"{'horizon':>7} | {'production (recorded)':>24} | {'replay vs prod':>24} | {'backtest daily_all_slots':>24} | "
         f"{'baseline daily_all_slots':>24} | {'model hourly_open':>24} | {'baseline hourly_open':>24}",
@@ -429,6 +478,11 @@ def _parse_args(argv):
     parser.add_argument("--every", type=int, help="days between nightly origins (default 1)")
     parser.add_argument("--horizons", default=",".join(map(str, DEFAULT_HORIZONS)),
                         help="comma-separated park-day horizons (default: the evaluation horizons)")
+    parser.add_argument("--model-version", default=MODEL_VERSION,
+                        help="ModelRun.version whose recorded runs are the production comparison and "
+                             f"--origins production (default: the current {MODEL_VERSION})")
+    parser.add_argument("--no-weather", action="store_true",
+                        help="make every weather feature unknown, in training and at the slots (ablation)")
     parser.add_argument("--output", help="write the full report as JSON here")
     args = parser.parse_args(argv)
     if args.origins == "production" and args.every is not None:
@@ -440,7 +494,7 @@ def _parse_args(argv):
 
 def resolve_origins(conn, args) -> list[datetime]:
     if args.origins == "production":
-        return fetch_production_origins(conn, args.first_issue, args.last_issue)
+        return fetch_production_origins(conn, args.first_issue, args.last_issue, args.model_version)
     return nightly_origins(args.first_issue, args.last_issue, args.every)
 
 
@@ -458,7 +512,10 @@ def main(argv=None) -> int:
         if not origins:
             print(f"No {args.origins} origins in that range", file=sys.stderr)
             return 1
-        report = run(conn, origins, horizons, args.origins)
+        report = run(
+            conn, origins, horizons, args.origins,
+            production_version=args.model_version, use_weather=not args.no_weather,
+        )
     print(format_report(report))
     if args.output:
         with open(args.output, "w") as f:
