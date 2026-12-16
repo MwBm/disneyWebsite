@@ -157,6 +157,7 @@ The model must never publish worse forecasts than the baseline it is scored agai
 - If there are at least `GUARD_MIN_ROWS` (200) such rows and the model's error sum is **more than** `GUARD_RATIO` (1.05) × the baseline's, the guard trips: every boosted ride becomes `TrainedModel(model=None, guarded=True)` and publishes its `seasonal_naive` column, rounded and clipped like any prediction, or its hour mean (then its overall mean) where the baseline has no value. 1.05 is the acceptance margin; never loosen it to keep a model.
 - A guarded ride's `cv_mae_minutes` is its own baseline MAE on that fold, and its confidence comes from that through the usual formula (`FALLBACK_CONFIDENCE` if the fold never validated it). Fallback rides (under `MIN_SAMPLES`) are never guarded; without CV (`cross_validate=False`) there is no guard.
 - Every run records the guard's state in `ModelRun.metrics.guard` (`rows`, `modelMae`, `baselineMae`, `ratio`, `limit`, `tripped`), so shrinking headroom shows before it trips, plus `guardedRideCount` and `guardedRides`. A trip logs a WARNING; guarded rides are not counted in `boostedRideCount` or `meanCvMae`.
+- **Alerting:** the daily `freshness.yml` check fails (and GitHub emails) when the newest run's guard tripped, and adds a non-failing warning when its ratio is above 1.0. See [runbook-cron.md](runbook-cron.md#freshnessyml-forecast-freshness).
 
 The guard only sees CV. A bug that exists only at serving (train/serve skew) is outside it; `tests/test_parity.py` and `tests/test_leakage.py` cover that.
 

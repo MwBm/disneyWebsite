@@ -1,5 +1,6 @@
 """The ml-service jobs against real Postgres: SQL, transactions, enum casts."""
 
+import json
 import uuid
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -486,6 +487,37 @@ def test_fetch_status_only_counts_successful_train_runs(pg):
         datetime(2026, 10, 12, 6, 30),
         datetime(2026, 8, 20, 12, 0),
     )
+
+
+def _model_run_with(pg, version, cutoff, metrics):
+    pg.execute(
+        'INSERT INTO "ModelRun" (id, version, "featureVersion", "trainingCutoff", metrics) VALUES (%s, %s, %s, %s, %s)',
+        (str(uuid.uuid4()), version, "f", cutoff, json.dumps(metrics)),
+    )
+
+
+def test_fetch_latest_guard_on_an_empty_database(pg):
+    assert check_freshness.fetch_latest_guard(pg) == (None, None)
+
+
+def test_fetch_latest_guard_reads_the_newest_run_that_recorded_one(pg):
+    base = datetime(2026, 12, 15, 13, 0)
+    tripped = {"rows": 650000, "modelMae": 7.8, "baselineMae": 6.9, "ratio": 1.1304, "limit": 1.05, "tripped": True}
+    _model_run_with(pg, pipeline.MODEL_VERSION, base - timedelta(days=1), {"guard": {**tripped, "tripped": False}})
+    _model_run_with(pg, pipeline.MODEL_VERSION, base, {"guard": tripped})
+    _model_run_with(pg, "seasonal-naive-v1", base + timedelta(seconds=1), {"rideCount": 50})  # newer, no guard
+    _model_run_with(pg, "xgboost-per-ride-v4", base + timedelta(hours=1), {"meanCvMae": 5.0})  # pre-P6, no guard
+
+    ran_at, guard = check_freshness.fetch_latest_guard(pg)
+
+    assert ran_at == base
+    assert guard == tripped and guard["tripped"] is True and guard["ratio"] == 1.1304  # jsonb types round-trip
+
+
+def test_fetch_latest_guard_returns_a_null_guard_as_none(pg):
+    cutoff = datetime(2026, 12, 15, 13, 0)
+    _model_run_with(pg, pipeline.MODEL_VERSION, cutoff, {"guard": None})  # a run without CV evidence
+    assert check_freshness.fetch_latest_guard(pg) == (cutoff, None)
 
 
 def test_train_stores_observed_weather_and_trains_on_it(pg, open_meteo):

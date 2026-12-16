@@ -111,6 +111,7 @@ Marked `integration` and deselected by default (`pytest.ini`). `conftest.py` pro
 - the `JobKind` enum cast;
 - archive bucketing across both DST transitions, merges, renames and the hour-aligned cutoff;
 - forecast retention;
+- `check_freshness.fetch_latest_guard`: an empty database reads nothing; the newest run that recorded a guard wins over newer baseline and pre-P6 runs without one, with jsonb types intact; a `null` guard reads as `None`;
 - the full `train.main()` on seeded data, including a stale ride that a previous run had listed as active (deactivated, no forecast rows, counted in `staleRideCount`), with the runtime guard's state round-tripping through `metrics` (quiet: ratio under 1.05, no guarded ride);
 - the nightly seasonal-naive baseline written beside the model through the real `HourlyWait` view;
 - the `HourlyWait` view: open-only averages, NULL for closed hours, per-park keys, the repeated fall-back hour, and **archiving never changes it** (`test_hourly_wait_db.py`);
@@ -286,7 +287,8 @@ An end-to-end accuracy check on synthetic history with a known level shift (abou
 - `ride_day_summaries` folds slots into 24 hourly values and a daily mean, rounds like Python, and keys late-evening slots to their Pacific day
 
 ### `tests/test_check_freshness.py`
-- Daily window boundaries; train-age, horizon and archive-backlog thresholds; one aggregate read
+- Daily window boundaries; train-age, horizon and archive-backlog thresholds; one aggregate read plus one guard read
+- Runtime guard: a quiet guard, no recorded guard and a `null` guard (no CV evidence) alert nothing; a tripped guard is an error naming the run time in UTC (naive or aware) and its numbers, with a readable ratio for a perfect baseline; only `tripped: true` counts; missing fields still alert without crashing; a ratio above 1.0 that has not tripped is a warning only (exactly 1.0 is not); `main` fails with a "Runtime guard tripped" annotation, passes with a "Model no better than baseline" warning, logs a quiet guard's ratio, and reports stale forecasts and a trip together
 
 ### `tests/test_workflows.py`
 - Every `schedule:` workflow is in collect.yml's keepalive list, and only that job gets `actions: write`

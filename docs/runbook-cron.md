@@ -7,7 +7,7 @@
 | Workflow | Trigger | Timeout | Purpose |
 |---|---|---|---|
 | `collect.yml` | Dispatch every 30 min (cron-job.org) | 10 min | Record live waits; keep scheduled workflows enabled |
-| `freshness.yml` | Daily 13:47 UTC + dispatch | 10 min | Alert when the forecast window, training, or archive is stale |
+| `freshness.yml` | Daily 13:47 UTC + dispatch | 10 min | Alert when the forecast window, training, or archive is stale, or the runtime guard tripped |
 | `train.yml` | Dispatch daily 05:00 Pacific (cron-job.org) + fallback 06:17 UTC | 20 min | Retrain on all history, write the 30-day forecast window and its daily projections |
 | `archive.yml` | Sundays 09:00 UTC + dispatch | 10 min | Raw rows older than 30 days → `HourlyWaitSummary`; apply every table's retention |
 | `sync-date-context.yml` | Daily 05:30 UTC + dispatch | 10 min | Tier, holiday and weather via the Vercel endpoint |
@@ -42,11 +42,14 @@ Runs `gh workflow enable` for every workflow in `SCHEDULED_WORKFLOWS`, using the
 
 ## `freshness.yml`: forecast freshness
 
-Runs `ml-service/check_freshness.py --force`, which writes nothing and reads a single aggregate row. Without `--force` the script only checks inside a 12:00–12:30 UTC window, a guard kept for manual callers. It runs separately from collection, so a stale-data alert cannot make a successful collection look failed. It fails only the freshness workflow when any of these hold:
+Runs `ml-service/check_freshness.py --force`, which writes nothing and reads a single aggregate row plus the latest model run's `metrics.guard`. Without `--force` the script only checks inside a 12:00–12:30 UTC window, a guard kept for manual callers. It runs separately from collection, so a stale-data alert cannot make a successful collection look failed. It fails only the freshness workflow when any of these hold:
 
 - the latest successful `CollectRun` with `job = 'train'` is older than 30 h (one missed nightly run plus routine GitHub schedule delay);
 - `DailyForecast` ends less than 27 days ahead (a healthy run writes 29);
-- the oldest `WaitTimeRecord` row is more than 38 days old (archive has stopped).
+- the oldest `WaitTimeRecord` row is more than 38 days old (archive has stopped);
+- the newest `ModelRun` that recorded a runtime guard has `guard.tripped = true`: the model lost to the seasonal-naive baseline in CV, so every boosted ride is publishing the baseline (see [runbook-ml-service.md](runbook-ml-service.md#runtime-guard-p6-dec-2026)). The error annotation, titled "Runtime guard tripped", names the run and its model and baseline MAE. Check that run's train.yml log and recent feature, data or dependency changes.
+
+A guard ratio above 1.0 that has not tripped (the model is no better than the baseline, but not 5% worse) adds a "Model no better than baseline" warning annotation without failing the workflow, so GitHub sends no email for it; check the run summary. A healthy run logs `Runtime guard quiet: ratio …`. A run without CV evidence (`guard: null`) and runs from before P6 are ignored.
 
 It does not check collection. If cron-job.org stops dispatching, no collect run starts, so none fails and GitHub sends no email; the only signal is `dataQualityOk: false` on the site (see Monitoring).
 
@@ -134,7 +137,7 @@ FROM "CollectRun" ORDER BY "ranAt" DESC LIMIT 20;
 
 Archive runs are logged from 2026-09-13 onwards; earlier archive runs left no row.
 
-- **Daily:** `freshness.yml` fails and emails when training, the forecast window or the archive is stale.
+- **Daily:** `freshness.yml` fails and emails when training, the forecast window or the archive is stale, or the runtime guard tripped.
 - **Any failed workflow:** GitHub sends a failure email.
 - **Workflows GitHub disabled:** `gh workflow list --all` shows any in state `disabled_inactivity`.
 - **Forecasts API:** `/api/forecast` reports `dataQualityOk: false` unless a successful collect run finished within the last 90 minutes, and the home and wait-times pages show a stale-data note. This is the only signal for collect runs that never start; nothing alerts on it.

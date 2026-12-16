@@ -110,7 +110,7 @@ GitHub Actions: collect.yml (dispatched every 30 min by cron-job.org)
   └── keep-schedules-enabled        ← re-enables scheduled workflows GitHub disables for inactivity
 
 GitHub Actions: freshness.yml (daily 13:47 UTC)
-  └── ml-service/check_freshness.py ← fails when training, the forecast window or the archive is stale
+  └── ml-service/check_freshness.py ← fails when training, the forecast window or the archive is stale, or the runtime guard tripped
 
 GitHub Actions: train.yml (dispatched daily 05:00 Pacific by cron-job.org; guarded fallback schedule)
   └── ml-service/train.py

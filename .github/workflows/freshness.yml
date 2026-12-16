@@ -24,6 +24,8 @@ jobs:
         working-directory: ml-service
         run: pip install -r requirements.txt
 
+      # Also fails when the latest model run's runtime guard tripped (forecasts are the
+      # seasonal-naive baseline); a guard ratio above 1.0 only adds a warning annotation.
       - name: Check forecast freshness
         working-directory: ml-service
         env:
