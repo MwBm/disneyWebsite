@@ -1,29 +1,20 @@
+import weatherConfig from "./weather-config.json";
+
 /** Single source of truth for Anaheim weather; /api/weather serves it to the browser. */
-export const ANAHEIM_LAT = 33.8366;
-export const ANAHEIM_LON = -117.9143;
+export const ANAHEIM_LAT = weatherConfig.latitude;
+export const ANAHEIM_LON = weatherConfig.longitude;
 
 /** Open-Meteo only forecasts this far out; beyond it we use climatology. */
-export const FORECAST_HORIZON_DAYS = 16;
+export const FORECAST_HORIZON_DAYS = weatherConfig.forecastHorizonDays;
 
 /** precipMm at or above this reads as a rainy day. */
-export const RAINY_PRECIP_MM = 2.5;
+export const RAINY_PRECIP_MM = weatherConfig.rainyPrecipMm;
 
-// Climatological monthly means for Anaheim (°F high, °F low, precip mm/day)
-// Source: NOAA 30-year normals. Used when date > 16 days out (Open-Meteo forecast limit).
-const ANAHEIM_MONTHLY_NORMALS: Record<number, { tempHigh: number; tempLow: number; precipMm: number }> = {
-  1:  { tempHigh: 68, tempLow: 48, precipMm: 2.5 },
-  2:  { tempHigh: 69, tempLow: 49, precipMm: 2.5 },
-  3:  { tempHigh: 72, tempLow: 52, precipMm: 1.5 },
-  4:  { tempHigh: 76, tempLow: 55, precipMm: 0.5 },
-  5:  { tempHigh: 80, tempLow: 60, precipMm: 0.1 },
-  6:  { tempHigh: 86, tempLow: 64, precipMm: 0.0 },
-  7:  { tempHigh: 93, tempLow: 69, precipMm: 0.0 },
-  8:  { tempHigh: 93, tempLow: 70, precipMm: 0.1 },
-  9:  { tempHigh: 89, tempLow: 67, precipMm: 0.3 },
-  10: { tempHigh: 81, tempLow: 61, precipMm: 0.5 },
-  11: { tempHigh: 73, tempLow: 53, precipMm: 1.5 },
-  12: { tempHigh: 67, tempLow: 47, precipMm: 2.0 },
-};
+type MonthlyNormal = { tempHigh: number; tempLow: number; precipMm: number };
+
+// Climatological monthly means for Anaheim, shared with ml-service/weather.py
+// through weather-config.json. Used when date > 16 days out (Open-Meteo forecast limit).
+const ANAHEIM_MONTHLY_NORMALS: Record<string, MonthlyNormal> = weatherConfig.monthlyNormals;
 
 /** WMO weather codes used by Open-Meteo. */
 export const WMO_CLEAR = 0;
@@ -84,7 +75,7 @@ export async function fetchWeatherForecast(startDate: string, endDate: string): 
 
 export function climatologicalWeather(dateStr: string): WeatherDay {
   const month = parseInt(dateStr.slice(5, 7), 10);
-  const n = ANAHEIM_MONTHLY_NORMALS[month];
+  const n = ANAHEIM_MONTHLY_NORMALS[String(month)];
 
   // A malformed date string indexes the record with NaN; fall back to a mild day.
   if (!n) {

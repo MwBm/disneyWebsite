@@ -10,14 +10,24 @@ import sys
 import time
 import uuid
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, time as clock_time, timezone
+from typing import NamedTuple, Optional
 from zoneinfo import ZoneInfo
 
+import httpx
 import psycopg
 
 logger = logging.getLogger(__name__)
 
 PARK_TZ = ZoneInfo("America/Los_Angeles")
+
+# cron-job.org dispatches train.yml at this Pacific wall-clock time, before the
+# parks open, so a run's issue date is the first park day it forecasts and
+# every earlier day is complete (features.py reads only days before the issue
+# date). train.yml's own schedule is a fallback; tests/test_workflows.py checks
+# it lands after this time even when GitHub starts it hours late. The
+# backtest's default origins use it.
+TRAIN_LOCAL_TIME = clock_time(5, 0)
 
 # WaitTimeRecord.windowedAt and DailyForecast.forecastFor are aligned to this.
 WINDOW_MINUTES = 30
@@ -108,12 +118,44 @@ def as_utc(dt: datetime) -> datetime:
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
 
 
+def forecast_date(slot: datetime) -> datetime:
+    """The UTC-midnight key representing a park-local forecast date."""
+    return datetime.combine(as_utc(slot).astimezone(PARK_TZ).date(), datetime.min.time(), tzinfo=timezone.utc)
+
+
 def park_date_key(dt: datetime) -> str:
     return as_utc(dt).astimezone(PARK_TZ).strftime("%Y-%m-%d")
 
 
 def park_hour(dt: datetime) -> int:
     return as_utc(dt).astimezone(PARK_TZ).hour
+
+
+class RideDaySummary(NamedTuple):
+    """One ride's forecast for one park day, as ForecastEvaluation records it."""
+    park_id: int
+    ride_id: int
+    target_date: datetime                 # forecast_date key: UTC midnight of the park date
+    avg_wait: int                         # Python's round of the mean over every predicted slot
+    hourly: tuple[Optional[float], ...]   # 24 park hours: mean of that hour's slots, None if none predicted
+
+
+def ride_day_summaries(slot_values: dict[tuple[int, int, datetime], float]) -> list[RideDaySummary]:
+    """(park, ride, slot) -> value, folded into one summary per ride and park day, sorted.
+
+    The model's and the baseline's evaluations both come from here, so they are
+    recorded on exactly the same terms.
+    """
+    days: dict[tuple[int, int, datetime], dict[int, list[float]]] = {}
+    for (park_id, ride_id, slot), value in slot_values.items():
+        hours = days.setdefault((park_id, ride_id, forecast_date(slot)), {})
+        hours.setdefault(park_hour(slot), []).append(float(value))
+    summaries = []
+    for (park_id, ride_id, day), hours in sorted(days.items()):
+        every_slot = [v for values in hours.values() for v in values]
+        hourly = tuple(sum(hours[h]) / len(hours[h]) if h in hours else None for h in range(24))
+        summaries.append(RideDaySummary(park_id, ride_id, day, int(round(sum(every_slot) / len(every_slot))), hourly))
+    return summaries
 
 
 def require_known_job(job: str) -> None:
@@ -196,3 +238,40 @@ def run_logged_job(job: str, work: Callable[[psycopg.Connection], int]) -> int:
     except Exception as log_exc:
         logger.error("Failed to log the failure to CollectRun: %s", log_exc)
     return 1
+
+
+# Outbound HTTP (Queue-Times, Open-Meteo): bounded retries for transient failures.
+FETCH_ATTEMPTS = 3
+FETCH_RETRY_BASE_SECONDS = 1.0
+FETCH_TIMEOUT_SECONDS = 20.0
+RETRYABLE_HTTP_STATUS_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
+
+
+def get_json_with_retries(url: str, label: str):
+    """GET `url` and return its JSON, retrying transport errors and retryable statuses.
+
+    Other HTTP errors raise at once; the last error raises after FETCH_ATTEMPTS.
+    `label` names the service in the retry warnings.
+    """
+    for attempt in range(1, FETCH_ATTEMPTS + 1):
+        try:
+            res = httpx.get(url, timeout=FETCH_TIMEOUT_SECONDS)
+            res.raise_for_status()
+            return res.json()
+        except httpx.HTTPStatusError as exc:
+            retryable = exc.response.status_code in RETRYABLE_HTTP_STATUS_CODES
+            error: Exception = exc
+        except httpx.TransportError as exc:
+            retryable = True
+            error = exc
+
+        if not retryable or attempt == FETCH_ATTEMPTS:
+            raise error
+        delay = FETCH_RETRY_BASE_SECONDS * (2 ** (attempt - 1))
+        logger.warning(
+            "%s request %s attempt %d/%d failed: %s; retrying in %.1fs",
+            label, url, attempt, FETCH_ATTEMPTS, error, delay,
+        )
+        time.sleep(delay)
+
+    raise AssertionError("unreachable")

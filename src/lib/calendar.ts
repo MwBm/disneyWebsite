@@ -100,3 +100,41 @@ export function isSchoolBreakDate(date: Date): boolean {
 
   return false;
 }
+
+/**
+ * Years covered by calendar-dates.json, the generated list that ml-service
+ * reads instead of re-implementing these rules. Regenerate it after changing
+ * a rule or these bounds:
+ *
+ *   npm run calendar:dates
+ *
+ * tests/lib/calendar-dates.test.ts fails while the file is out of date, and
+ * ml-service/tests/test_calendar_dates.py fails when it stops covering the
+ * next two years.
+ */
+export const CALENDAR_DATES_FIRST_YEAR = 2015;
+export const CALENDAR_DATES_LAST_YEAR = 2035;
+
+export type CalendarDates = {
+  firstYear: number;
+  lastYear: number;
+  holidays: string[];
+  schoolBreaks: string[];
+};
+
+/** Every holiday and school-break date (YYYY-MM-DD) from firstYear through lastYear, in order. */
+export function buildCalendarDates(firstYear: number, lastYear: number): CalendarDates {
+  if (!Number.isInteger(firstYear) || !Number.isInteger(lastYear) || lastYear < firstYear) {
+    throw new Error(`buildCalendarDates: bad year range ${firstYear}..${lastYear}`);
+  }
+  const holidays: string[] = [];
+  const schoolBreaks: string[] = [];
+  const end = Date.UTC(lastYear, 11, 31);
+  for (let t = Date.UTC(firstYear, 0, 1); t <= end; t += 86_400_000) {
+    const day = new Date(t);
+    const key = day.toISOString().slice(0, 10);
+    if (isHolidayDate(day)) holidays.push(key);
+    if (isSchoolBreakDate(day)) schoolBreaks.push(key);
+  }
+  return { firstYear, lastYear, holidays, schoolBreaks };
+}

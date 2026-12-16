@@ -9,6 +9,7 @@
   "crowdDailyScorePercentile": 0.75,
   "historicalTierBonus": 3,
   "headlinerRideIds": [],
+  "staleRideDays": 7,
   "parks": [
     {
       "id": 16,

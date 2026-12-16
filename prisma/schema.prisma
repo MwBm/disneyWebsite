@@ -59,9 +59,27 @@ model DateContext {
   precipMm        Float?    // total precipitation in mm
   isRainy         Boolean?  // true when precipMm >= 2.5
   weatherFetchedAt DateTime? // when weather was last fetched
+  // Raw schedule values (ThemeParks.wiki), stored from Dec 2026 on. The source
+  // publishes only forward schedules, so a missed day can't be recovered later.
+  openingTime     DateTime? // park opening on this date, from the OPERATING entry
+  closingTime     DateTime? // park closing on this date
+  llmpPriceCents  Int?      // Lightning Lane Multi Pass price; tier is derived from it
 
   @@unique([parkId, date])
   @@index([date])
+}
+
+// Observed daily Anaheim weather (Open-Meteo archive), one row per park date;
+// both parks share it. ml-service/weather.py writes it: a one-off backfill,
+// then the train job tops up recent days. Training reads observed weather from
+// here; serving reads DateContext's forecast or climatology.
+model WeatherObservation {
+  date      DateTime @id // midnight UTC of the park date
+  tempHigh  Float    // °F
+  tempLow   Float    // °F
+  precipMm  Float
+  source    String   // e.g. "open-meteo-archive"
+  fetchedAt DateTime @default(now())
 }
 
 // Which ml-service job wrote a CollectRun row. Keep in sync with
@@ -181,6 +199,10 @@ model ForecastEvaluation {
   predictedAvgWait Int
   actualAvgWait    Int?
   mae              Float?
+  /// 24 park-hour predictions (NULL where none); scored on open hours by the nightly backfill
+  predictedHourly  Float[]
+  maeHourlyOpen    Float?
+  maeDailyOpen     Float?
   createdAt        DateTime @default(now())
 
   @@unique([modelRunId, parkId, rideId, targetDate])

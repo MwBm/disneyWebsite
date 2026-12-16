@@ -11,21 +11,15 @@ import json
 import logging
 import os
 import sys
-import time
 import uuid
 from datetime import datetime, timezone
 
-import httpx
 from pydantic import BaseModel
 
-from common import WINDOW_MINUTES, run_logged_job
+from common import WINDOW_MINUTES, get_json_with_retries, run_logged_job
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
-
-FETCH_ATTEMPTS = 3
-FETCH_RETRY_BASE_SECONDS = 1.0
-RETRYABLE_HTTP_STATUS_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
 
 
 class _QueueTimesRide(BaseModel):
@@ -64,32 +58,7 @@ def round_to_window(dt: datetime) -> datetime:
 
 def _fetch_park(url: str) -> _QueueTimesResponse:
     """Fetch one park with bounded retries for transient HTTP failures."""
-    for attempt in range(1, FETCH_ATTEMPTS + 1):
-        try:
-            res = httpx.get(url, timeout=20.0)
-            res.raise_for_status()
-            return _QueueTimesResponse.model_validate(res.json())
-        except httpx.HTTPStatusError as exc:
-            retryable = exc.response.status_code in RETRYABLE_HTTP_STATUS_CODES
-            error: Exception = exc
-        except httpx.TransportError as exc:
-            retryable = True
-            error = exc
-
-        if not retryable or attempt == FETCH_ATTEMPTS:
-            raise error
-        delay = FETCH_RETRY_BASE_SECONDS * (2 ** (attempt - 1))
-        logger.warning(
-            "queue-times request %s attempt %d/%d failed: %s; retrying in %.1fs",
-            url,
-            attempt,
-            FETCH_ATTEMPTS,
-            error,
-            delay,
-        )
-        time.sleep(delay)
-
-    raise AssertionError("unreachable")
+    return _QueueTimesResponse.model_validate(get_json_with_retries(url, "queue-times"))
 
 
 def fetch_live_rides() -> list[dict]:

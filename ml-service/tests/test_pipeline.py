@@ -1,21 +1,43 @@
-"""Tests for pipeline.py — training-data loading, feature engineering, forecast writing."""
+"""Tests for pipeline.py: history loading, context, forecasting and forecast writing."""
 
+import json
 import math
-import pytest
-from datetime import datetime, date, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import MagicMock
 
+import numpy as np
+import pytest
+
+import pipeline
+from factories import (
+    CONTEXTS_KEY,
+    HOURLY_KEY,
+    NAMES_KEY,
+    OBSERVATIONS_KEY,
+    days_before,
+    hourly_rows,
+    hourly_waits,
+    pacific,
+    ride_names,
+)
+from features import FEATURE_LOOKBACK_DAYS, HourlyWait, WaitGrid
+from model import FALLBACK_CONFIDENCE, PairedErrors, TrainedModel
 from pipeline import (
     PARK_CLOSED_LOCAL_HOURS,
     PARK_TZ,
-    attach_cross_ride_features,
+    as_of_context_for,
     build_forecast_slots,
-    compute_lag_features,
     fetch_date_contexts,
+    forecast_slots,
+    history_grid,
+    load_hourly_history,
     park_date_key,
+    stored_context_for,
 )
-from schemas import DateContext, RideForecast, RideHistory
-from model import train_ride_models, MIN_SAMPLES
+from schemas import DateContext, RideForecast
+from weather import Weather, climatology
+
+_pacific = pacific
 
 
 def _slot_forecasts(day: int, park_scores: list[int]) -> list:
@@ -81,8 +103,8 @@ def _make_mock_conn(fetchall_rows):
 
 def test_fetch_date_contexts_returns_keyed_dict():
     rows = [
-        (16, date(2026, 6, 1), 3, None, True, False, 82.0, 60.0, 0.0, False),
-        (17, date(2026, 6, 2), 0, "Oogie Boogie", False, True, None, None, 3.2, None),
+        (16, date(2026, 6, 1), 3, None, 82.0, 60.0, 0.0),
+        (17, date(2026, 6, 2), None, "Oogie Boogie", None, None, 3.2),
     ]
     conn = _make_mock_conn(rows)
     dates = [
@@ -91,173 +113,19 @@ def test_fetch_date_contexts_returns_keyed_dict():
     ]
     result = fetch_date_contexts(conn, dates)
 
-    assert (16, "2026-06-01") in result
-    assert result[(16, "2026-06-01")].tier == 3
-    assert result[(16, "2026-06-01")].is_holiday is True
-    assert result[(16, "2026-06-01")].temp_high == 82.0
-    assert result[(16, "2026-06-01")].temp_low == 60.0
-    assert result[(16, "2026-06-01")].precip_mm == pytest.approx(0.0)
-    assert result[(16, "2026-06-01")].is_rainy is False
-
-    assert (17, "2026-06-02") in result
-    assert result[(17, "2026-06-02")].has_special_event is True
-    assert result[(17, "2026-06-02")].temp_high is None
-    assert result[(17, "2026-06-02")].precip_mm == pytest.approx(3.2)
-    assert result[(17, "2026-06-02")].is_rainy is False  # None → default False
+    assert result[(16, "2026-06-01")] == DateContext(
+        tier=3, has_special_event=False, temp_high=82.0, temp_low=60.0, precip_mm=0.0,
+    )
+    # A NULL tier or weather stays unknown; the row itself makes "no event" known.
+    assert result[(17, "2026-06-02")] == DateContext(
+        tier=None, has_special_event=True, temp_high=None, temp_low=None, precip_mm=3.2,
+    )
 
 
 def test_fetch_date_contexts_empty_dates_returns_empty():
     conn = _make_mock_conn([])
     assert fetch_date_contexts(conn, []) == {}
 
-
-# ---------------------------------------------------------------------------
-# Lag feature computation tests
-# ---------------------------------------------------------------------------
-
-def _make_history(ride_id: int, base_date: datetime, n_days: int, base_wait: int = 30):
-    return [
-        RideHistory(
-            ride_id=ride_id, ride_name=f"Ride {ride_id}", land_name="Land",
-            wait_time=base_wait + i, is_open=True,
-            recorded_at=base_date - timedelta(days=i),
-        )
-        for i in range(n_days)
-    ]
-
-
-def test_lag_7d_populated_from_prior_record():
-    base = datetime(2026, 6, 15, 14, 0, tzinfo=timezone.utc)
-    records = [
-        RideHistory(
-            ride_id=1, ride_name="Test", land_name="Land",
-            wait_time=50, is_open=True, recorded_at=base,
-        ),
-        RideHistory(
-            ride_id=1, ride_name="Test", land_name="Land",
-            wait_time=28, is_open=True, recorded_at=base - timedelta(days=7),
-        ),
-    ]
-    enriched = compute_lag_features(records)
-    target = next(r for r in enriched if r.recorded_at == base)
-    assert target.lag_features is not None
-    assert target.lag_features.lag_7d_wait == pytest.approx(28.0)
-
-
-def test_lag_is_missing_when_no_prior_data():
-    record = RideHistory(
-        ride_id=99, ride_name="New", land_name="Land",
-        wait_time=40, is_open=True,
-        recorded_at=datetime(2026, 1, 8, 14, 0, tzinfo=timezone.utc),
-    )
-    enriched = compute_lag_features([record])
-    assert math.isnan(enriched[0].lag_features.lag_7d_wait)
-    assert math.isnan(enriched[0].lag_features.lag_14d_wait)
-
-
-def test_cross_ride_pct_open():
-    slot_time = datetime(2026, 6, 15, 14, 0, tzinfo=timezone.utc)
-    # rides 1-3 open, ride 4 closed → 3 of 4 = 0.75
-    records = [
-        RideHistory(
-            ride_id=i, ride_name=f"R{i}", land_name="Land",
-            wait_time=30, is_open=(i < 4), recorded_at=slot_time,
-        )
-        for i in range(1, 5)
-    ]
-    enriched = attach_cross_ride_features(records, frozenset())
-    pcts = {r.ride_id: r.lag_features.pct_rides_open for r in enriched}
-    assert all(v == pytest.approx(0.75) for v in pcts.values())
-
-
-def test_cross_ride_headliner_open():
-    slot_time = datetime(2026, 6, 15, 14, 0, tzinfo=timezone.utc)
-    records = [
-        RideHistory(
-            ride_id=1, ride_name="Headliner", land_name="Land",
-            wait_time=60, is_open=True, recorded_at=slot_time,
-        ),
-        RideHistory(
-            ride_id=2, ride_name="Other", land_name="Land",
-            wait_time=20, is_open=True, recorded_at=slot_time,
-        ),
-    ]
-    enriched = attach_cross_ride_features(records, frozenset({1}))
-    assert all(r.lag_features.is_headliner_open == pytest.approx(1.0) for r in enriched)
-
-
-def test_cross_ride_headliner_closed():
-    slot_time = datetime(2026, 6, 15, 14, 0, tzinfo=timezone.utc)
-    records = [
-        RideHistory(
-            ride_id=1, ride_name="Headliner", land_name="Land",
-            wait_time=0, is_open=False, recorded_at=slot_time,
-        ),
-        RideHistory(
-            ride_id=2, ride_name="Other", land_name="Land",
-            wait_time=30, is_open=True, recorded_at=slot_time,
-        ),
-    ]
-    enriched = attach_cross_ride_features(records, frozenset({1}))
-    assert all(r.lag_features.is_headliner_open == pytest.approx(0.0) for r in enriched)
-
-
-# ---------------------------------------------------------------------------
-# Context pipeline tests
-# ---------------------------------------------------------------------------
-
-def test_training_context_tier_flows_through():
-    """DateContext tier=3 must appear as feature value 3.0 after context attachment."""
-    from model import _extract_features
-    records = [
-        RideHistory(
-            ride_id=1, ride_name="Test Ride", land_name="Test Land",
-            wait_time=40 + (i % 10), is_open=True,
-            recorded_at=datetime(2026, 6, 1, 12, tzinfo=timezone.utc) + timedelta(days=i % 60),
-            context=DateContext(tier=3),
-        )
-        for i in range(MIN_SAMPLES + 10)  # must exceed MIN_SAMPLES to train a model
-    ]
-    trained = train_ride_models(records)
-    assert (16, 1) in trained
-    assert trained[(16, 1)].model is not None
-
-    sample = records[0]
-    features = _extract_features(sample.recorded_at, sample.context)
-    from model import FEATURE_NAMES
-    tier_idx = FEATURE_NAMES.index("tier")
-    assert features[tier_idx] == pytest.approx(3.0)
-
-
-def test_context_attachment_pipeline():
-    history = [
-        RideHistory(
-            ride_id=1, ride_name="Test", land_name="Land",
-            wait_time=30, is_open=True,
-            recorded_at=datetime(2026, 6, 1, 19, 0, tzinfo=timezone.utc),
-        ),
-        RideHistory(
-            ride_id=1, ride_name="Test", land_name="Land",
-            wait_time=35, is_open=True,
-            recorded_at=datetime(2026, 6, 15, 19, 0, tzinfo=timezone.utc),
-        ),
-    ]
-    context_map = {"2026-06-01": DateContext(tier=2, is_holiday=True)}
-    augmented = [
-        r.model_copy(update={"context": context_map.get(park_date_key(r.recorded_at), DateContext())})
-        for r in history
-    ]
-
-    assert all(r.context is not None for r in augmented)
-    assert augmented[0].context.tier == 2
-    assert augmented[0].context.is_holiday is True
-    assert augmented[1].context.tier == 0
-    assert augmented[1].context.is_holiday is False
-
-
-# ---------------------------------------------------------------------------
-# Transaction / partial-failure tests
-# ---------------------------------------------------------------------------
 
 def test_upsert_forecasts_no_delete_step():
     """upsert_forecasts must never issue a DELETE: deleting first would leave a window with no forecasts."""
@@ -282,198 +150,6 @@ def test_upsert_forecasts_no_delete_step():
     # Critical: cursor.execute (single SQL call) was never called — no DELETE issued.
     # Only executemany (the INSERT ... ON CONFLICT) was attempted, and it failed.
     cursor.execute.assert_not_called()
-
-
-
-
-# ---------------------------------------------------------------------------
-# Train/serve skew tests
-#
-# Training observes pct_rides_open / is_headliner_open directly; a future slot
-# cannot. These cover the imputation that keeps both sides on one distribution.
-# ---------------------------------------------------------------------------
-
-def _slot_records(hour_utc: int, open_flags: list[bool], day: int = 15):
-    slot = datetime(2026, 6, day, hour_utc, 0, tzinfo=timezone.utc)
-    return [
-        RideHistory(
-            ride_id=i + 1, ride_name=f"R{i + 1}", land_name="Land",
-            wait_time=30, is_open=flag, recorded_at=slot,
-        )
-        for i, flag in enumerate(open_flags)
-    ]
-
-
-def test_cross_ride_profile_averages_by_park_hour():
-    from pipeline import compute_cross_ride_profile
-
-    # 14:00 UTC = 07:00 Pacific, 22:00 UTC = 15:00 Pacific
-    morning = attach_cross_ride_features(
-        _slot_records(14, [True, False, False, False]), frozenset({1})
-    )
-    afternoon = attach_cross_ride_features(
-        _slot_records(22, [True, True, True, True]), frozenset({1})
-    )
-    profile = compute_cross_ride_profile(morning + afternoon)
-
-    assert profile[(16, 7)][0] == pytest.approx(0.25)
-    assert profile[(16, 15)][0] == pytest.approx(1.0)
-
-
-def test_cross_ride_profile_ignores_records_without_lag_features():
-    from pipeline import compute_cross_ride_profile
-
-    raw = _slot_records(22, [True, True])  # never passed through attach_*
-    assert compute_cross_ride_profile(raw) == {}
-
-
-def test_impute_uses_training_mean_not_a_constant_one():
-    """Training saw 0.25 open at 7am, so prediction must not send 1.0."""
-    from pipeline import _impute_cross_ride
-
-    profile = {(16, 7): (0.25, 0.0), (16, 15): (1.0, 1.0)}
-    assert _impute_cross_ride(profile, 16, 7) == (0.25, 0.0)
-    assert _impute_cross_ride(profile, 16, 15) == (1.0, 1.0)
-
-
-def test_impute_falls_back_to_overall_mean_for_an_unseen_hour():
-    from pipeline import _impute_cross_ride
-
-    profile = {(16, 10): (0.5, 0.0), (16, 14): (1.0, 1.0)}
-    pct, headliner = _impute_cross_ride(profile, 16, 23)
-    assert pct == pytest.approx(0.75)
-    assert headliner == pytest.approx(0.5)
-
-
-def test_impute_without_a_profile_returns_neutral_constants():
-    from pipeline import _impute_cross_ride
-
-    pct, _ = _impute_cross_ride(None, 16, 12)
-    assert pct == pytest.approx(1.0)
-    assert _impute_cross_ride({}, 16, 12)[0] == pytest.approx(1.0)
-
-
-# ---------------------------------------------------------------------------
-# Label-leakage guard
-# ---------------------------------------------------------------------------
-
-def test_rolling_mean_does_not_leak_the_label_when_no_prior_week_exists():
-    """rolling_7d_mean must never be imputed with the record's own wait_time.
-
-    Doing so hands the model the answer for every row lacking 7-day history,
-    which on a young dataset is most of them.
-    """
-    lone = RideHistory(
-        ride_id=1, ride_name="R1", land_name="Land",
-        wait_time=77, is_open=True,
-        recorded_at=datetime(2026, 6, 15, 20, 0, tzinfo=timezone.utc),
-    )
-    enriched = compute_lag_features([lone])
-    assert enriched[0].lag_features.rolling_7d_mean != 77.0
-    assert math.isnan(enriched[0].lag_features.rolling_7d_mean)
-
-
-def test_prediction_lags_keep_unavailable_future_history_missing():
-    """A 15-day forecast cannot know waits from one or eight days in the future."""
-    from pipeline import build_prediction_lag_features
-
-    conn = _make_mock_conn([])
-    # 19:00 UTC is noon Pacific in June, so this has a stable park-local hour.
-    slot = datetime(2026, 6, 16, 19, 0, tzinfo=timezone.utc)
-    lag = build_prediction_lag_features(conn, [(16, 1)], [slot])[(16, 1, "2026-06-16", 12)]
-
-    assert math.isnan(lag.lag_7d_wait)
-    assert math.isnan(lag.lag_14d_wait)
-    assert math.isnan(lag.rolling_7d_mean)
-    assert math.isnan(lag.rolling_7d_std)
-
-
-def test_prediction_lags_read_recent_raw_history():
-    """Unarchived waits are usable lags and must not be treated as missing."""
-    from pipeline import build_prediction_lag_features
-
-    cursor = MagicMock()
-    cursor.__enter__ = lambda s: s
-    cursor.__exit__ = MagicMock(return_value=False)
-    cursor.fetchall.side_effect = [[], [(16, 1, date(2026, 6, 1), 12, 37.0)]]
-    conn = MagicMock()
-    conn.cursor.return_value = cursor
-
-    slot = datetime(2026, 6, 8, 19, 0, tzinfo=timezone.utc)
-    lag = build_prediction_lag_features(conn, [(16, 1)], [slot])[(16, 1, "2026-06-08", 12)]
-
-    assert lag.lag_7d_wait == pytest.approx(37.0)
-    assert "WaitTimeRecord" in cursor.execute.call_args_list[1].args[0]
-
-
-def test_rolling_mean_still_uses_real_history_when_present():
-    base = datetime(2026, 6, 15, 20, 0, tzinfo=timezone.utc)
-    records = [
-        RideHistory(
-            ride_id=1, ride_name="R1", land_name="Land",
-            wait_time=w, is_open=True, recorded_at=base - timedelta(days=d),
-        )
-        for d, w in [(3, 20), (5, 40), (0, 99)]
-    ]
-    enriched = compute_lag_features(records)
-    target = next(r for r in enriched if r.recorded_at == base)
-    assert target.lag_features.rolling_7d_mean == pytest.approx(30.0)
-
-
-# ---------------------------------------------------------------------------
-# Headliner resolution
-# ---------------------------------------------------------------------------
-
-def test_resolve_headliner_ids_prefers_explicit_config():
-    from model import resolve_headliner_ids
-
-    history = _slot_records(22, [True, True, True, True])
-    assert resolve_headliner_ids(history, frozenset({99})) == frozenset({99})
-
-
-def test_resolve_headliner_ids_derives_top_quartile_by_mean_wait():
-    from model import resolve_headliner_ids
-
-    slot = datetime(2026, 6, 15, 22, 0, tzinfo=timezone.utc)
-    waits = {1: 90, 2: 70, 3: 20, 4: 10, 5: 5, 6: 3, 7: 2, 8: 1}
-    history = [
-        RideHistory(
-            ride_id=rid, ride_name=f"R{rid}", land_name="Land",
-            wait_time=w, is_open=True, recorded_at=slot,
-        )
-        for rid, w in waits.items()
-    ]
-    assert resolve_headliner_ids(history, frozenset()) == frozenset({1, 2})
-
-
-def test_resolve_headliner_ids_ignores_closed_records():
-    from model import resolve_headliner_ids
-
-    slot = datetime(2026, 6, 15, 22, 0, tzinfo=timezone.utc)
-    history = [
-        RideHistory(ride_id=1, ride_name="Closed", land_name="L",
-                    wait_time=999, is_open=False, recorded_at=slot),
-        RideHistory(ride_id=2, ride_name="Open", land_name="L",
-                    wait_time=50, is_open=True, recorded_at=slot),
-    ]
-    assert resolve_headliner_ids(history, frozenset()) == frozenset({2})
-
-
-def test_resolve_headliner_ids_on_empty_history():
-    from model import resolve_headliner_ids
-
-    assert resolve_headliner_ids([], frozenset()) == frozenset()
-
-
-# ---------------------------------------------------------------------------
-# build_forecast_slots edge cases
-#
-# The last slot of the Pacific day is 23:30, so a call just after it has no
-# slots left today.
-# ---------------------------------------------------------------------------
-
-def _pacific(y, m, d, hh, mm):
-    return datetime(y, m, d, hh, mm, tzinfo=PARK_TZ).astimezone(timezone.utc)
 
 
 def test_build_forecast_slots_is_empty_after_the_last_slot_of_the_day():
@@ -522,145 +198,339 @@ def test_build_forecast_slots_on_dst_days_has_32_unique_open_slots(day, first_sl
 
 
 # ---------------------------------------------------------------------------
-# generate_forecasts
+# History
 # ---------------------------------------------------------------------------
 
-RAW_KEY = 'SELECT "parkId", "rideId", "waitTime", "isOpen", "windowedAt" FROM "WaitTimeRecord"'
-ARCHIVE_KEY = 'SELECT "parkId", "rideId", "avgWait", "isOpen", date::date, hour FROM "HourlyWaitSummary"'
-NAMES_KEY = 'SELECT DISTINCT ON ("parkId", "rideId")'
-
-
-def _raw_history_rows(ride_ids, now, n_per_ride=12):
-    """Rows shaped like RAW_HISTORY_SQL: parkId, rideId, waitTime, isOpen, windowedAt (naive UTC)."""
-    return [
-        (16, rid, 20 + i, True, (now - timedelta(days=i + 1)).replace(tzinfo=None))
-        for rid in ride_ids
-        for i in range(n_per_ride)
-    ]
-
-
-def _names(ride_ids):
-    return [(16, rid, f"Ride {rid}", "Land") for rid in ride_ids]
-
-
-# ---------------------------------------------------------------------------
-# Training history reads
-# ---------------------------------------------------------------------------
-
-def test_training_history_joins_names_onto_id_only_rows(fake_db):
-    from pipeline import fetch_training_history
-
-    raw_at = datetime(2026, 9, 1, 19, 0)
-    fake_db.results[NAMES_KEY] = [(17, 1, "Soarin' Around the World", "Grizzly Peak"), (16, 2, "Matterhorn", "Fantasyland")]
-    fake_db.results[RAW_KEY] = [(17, 1, 45, True, raw_at)]
-    fake_db.results[ARCHIVE_KEY] = [(16, 2, 32.6, False, date(2026, 7, 4), 14)]
+def test_hourly_history_reads_names_then_every_open_hour_without_names_per_row(fake_db):
+    fake_db.results[NAMES_KEY] = [(17, 1, "Soarin' Around the World", "Grizzly Peak")]
+    fake_db.results[HOURLY_KEY] = [(17, 1, date(2026, 9, 1), 12, 45.5, 2)]
     conn = fake_db.connect("x")
 
-    raw, archived = fetch_training_history(conn)
+    waits, names = load_hourly_history(conn)
 
-    assert (raw.ride_id, raw.ride_name, raw.land_name, raw.wait_time, raw.is_open) == (
-        1, "Soarin' Around the World", "Grizzly Peak", 45, True,
-    )
-    assert raw.recorded_at == raw_at.replace(tzinfo=timezone.utc)
-    assert (archived.ride_id, archived.ride_name, archived.wait_time, archived.is_open) == (2, "Matterhorn", 33, False)
-    # 14:00 Pacific daylight time on Jul 4 is 21:00 UTC.
-    assert archived.recorded_at == datetime(2026, 7, 4, 21, 0, tzinfo=timezone.utc)
-
-
-def test_training_history_reads_all_raw_rows_and_no_names_per_row(fake_db):
-    """No time filter on raw rows (no gap behind a late archive) and IDs only (egress)."""
-    from pipeline import fetch_training_history
-
-    conn = fake_db.connect("x")
-    fetch_training_history(conn)
-
-    names_sql, raw_sql, archive_sql = conn.sql
+    assert waits == {(17, 1, date(2026, 9, 1), 12): HourlyWait(45.5, 2)}
+    assert names == {(17, 1): ("Soarin' Around the World", "Grizzly Peak")}
+    names_sql, hourly_sql = conn.sql
     assert names_sql.startswith(NAMES_KEY)
-    assert raw_sql == RAW_KEY
-    assert "WHERE" not in raw_sql
-    assert archive_sql.startswith(ARCHIVE_KEY)
-    for bulk in (raw_sql, archive_sql):
-        assert "rideName" not in bulk and "landName" not in bulk
+    assert HOURLY_KEY in hourly_sql and '"avgWait" IS NOT NULL' in hourly_sql
+    assert "rideName" not in hourly_sql and "landName" not in hourly_sql
 
 
-def test_hourly_archive_hour_in_the_repeated_fall_back_hour_resolves_to_daylight_time(fake_db):
-    from pipeline import fetch_hourly_archive
-
-    fake_db.results[ARCHIVE_KEY] = [(16, 1, 10.0, True, date(2026, 11, 1), 1)]
+def test_hourly_history_has_no_date_bound(fake_db):
     conn = fake_db.connect("x")
+    load_hourly_history(conn)
+    [hourly] = [s for s in conn.statements if HOURLY_KEY in s.sql]
+    start, end = hourly.params
+    assert start <= date(2000, 1, 1) and end >= date(2100, 1, 1)
 
-    [record] = fetch_hourly_archive(conn, {(16, 1): ("R", "L")})
-    # fold=0: the first 01:00, still PDT (UTC-7).
-    assert record.recorded_at == datetime(2026, 11, 1, 8, 0, tzinfo=timezone.utc)
+
+def test_hourly_history_drops_excluded_rides_by_id_and_by_name(fake_db, monkeypatch):
+    monkeypatch.setattr(pipeline, "EXCLUDED_RIDE_KEYS", frozenset({(16, 2)}))
+    monkeypatch.setattr(pipeline, "EXCLUDED_RIDE_NAMES", frozenset({(16, "Ride 3")}))
+    fake_db.results[NAMES_KEY] = ride_names([1, 2, 3])
+    fake_db.results[HOURLY_KEY] = [row for r in (1, 2, 3) for row in hourly_rows(r, [date(2026, 9, 1)], [12])]
+    waits, _ = load_hourly_history(fake_db.connect("x"))
+    assert {k[1] for k in waits} == {1}
+
+
+def test_an_excluded_id_in_one_park_is_kept_in_the_other(fake_db, monkeypatch):
+    monkeypatch.setattr(pipeline, "EXCLUDED_RIDE_KEYS", frozenset({(16, 1)}))
+    fake_db.results[NAMES_KEY] = ride_names([1], 16) + ride_names([1], 17)
+    fake_db.results[HOURLY_KEY] = hourly_rows(1, [date(2026, 9, 1)], [12]) + hourly_rows(1, [date(2026, 9, 1)], [12], park_id=17)
+    waits, _ = load_hourly_history(fake_db.connect("x"))
+    assert {k[:2] for k in waits} == {(17, 1)}
+
+
+# ---------------------------------------------------------------------------
+# Context
+# ---------------------------------------------------------------------------
+
+STORED = {(16, "2026-12-10"): DateContext(tier=4, has_special_event=True, temp_high=50, temp_low=40, precip_mm=9.0)}
+OBSERVED = {date(2026, 12, 10): Weather(70.0, 55.0, 0.0), date(2027, 1, 30): Weather(99.0, 80.0, 0.0)}
+
+
+def test_as_of_context_uses_stored_tier_and_observed_weather_near_the_issue_date():
+    context = as_of_context_for(STORED, OBSERVED)(16, date(2026, 12, 10), date(2026, 12, 1))
+    assert (context.tier, context.has_special_event) == (4, True)
+    assert (context.temp_high, context.temp_low, context.precip_mm) == (70.0, 55.0, 0.0)
+
+
+def test_as_of_context_uses_climatology_beyond_the_forecast_horizon():
+    context = as_of_context_for(STORED, OBSERVED)(16, date(2027, 1, 30), date(2026, 12, 1))
+    assert context.tier is None
+    assert context.temp_high == climatology(date(2027, 1, 30)).temp_high
+
+
+def test_as_of_context_without_weather_keeps_tier_and_drops_weather():
+    context = as_of_context_for(STORED, OBSERVED, use_weather=False)(16, date(2026, 12, 10), date(2026, 12, 1))
+    assert context.tier == 4 and context.temp_high is None and context.precip_mm is None
+
+
+def test_stored_context_is_what_the_sync_wrote_whatever_the_issue_date():
+    context_for = stored_context_for(STORED)
+    assert context_for(16, date(2026, 12, 10), date(2026, 12, 1)).temp_high == 50
+    assert context_for(17, date(2026, 12, 10), date(2026, 12, 1)) is None
+
+
+def test_fetch_day_contexts_asks_for_every_park_and_day(fake_db):
+    conn = fake_db.connect("x")
+    pipeline.fetch_day_contexts(conn, {16, 17}, [date(2026, 12, 2), date(2026, 12, 1), date(2026, 12, 1)])
+    [statement] = conn.statements
+    days, parks = statement.params
+    assert sorted(days) == ["2026-12-01", "2026-12-02"] and sorted(parks) == [16, 17]
+
+
+def test_fetch_day_contexts_of_nothing_reads_nothing(fake_db):
+    conn = fake_db.connect("x")
+    assert pipeline.fetch_day_contexts(conn, [], [date(2026, 12, 1)]) == {}
+    assert conn.statements == []
+
+
+# ---------------------------------------------------------------------------
+# Grid and forecasting
+# ---------------------------------------------------------------------------
+
+ISSUE = date(2026, 12, 6)
+
+
+def test_history_grid_ends_the_day_before_the_issue_date():
+    waits = hourly_waits(1, [ISSUE - timedelta(days=1), ISSUE, ISSUE + timedelta(days=1)], [12], 30.0)
+    grid = history_grid(waits, [(16, 1)], ISSUE)
+    assert grid.day(grid.n_days - 1) == ISSUE - timedelta(days=1)
+    assert np.nansum(grid.values) == 30.0
+
+
+def test_history_grid_always_covers_the_feature_lookback():
+    waits = hourly_waits(1, [ISSUE - timedelta(days=2)], [12])
+    grid = history_grid(waits, [(16, 1)], ISSUE)
+    assert grid.first_day <= ISSUE - timedelta(days=FEATURE_LOOKBACK_DAYS)
+
+
+def test_history_grid_starts_at_the_oldest_hour():
+    waits = hourly_waits(1, [ISSUE - timedelta(days=400)], [12])
+    assert history_grid(waits, [(16, 1)], ISSUE).first_day == ISSUE - timedelta(days=400)
+
+
+def test_history_grid_with_no_waits_is_all_nan():
+    grid = history_grid({}, [(16, 1)], ISSUE)
+    assert grid.n_days == FEATURE_LOOKBACK_DAYS and np.isnan(grid.values).all()
+
+
+class _ByHour:
+    """A stand-in model whose prediction is the row's hour column."""
+    def predict(self, X):
+        from features import FEATURE_NAMES
+        return X[:, FEATURE_NAMES.index("hour")] * 2
+
+
+def test_both_half_hour_slots_get_their_hours_prediction_and_the_models_confidence():
+    grid = history_grid(hourly_waits(1, days_before(ISSUE, 10)), [(16, 1)], ISSUE)
+    slots = [pacific(2026, 12, 7, 14), pacific(2026, 12, 7, 14, 30), pacific(2026, 12, 7, 15)]
+    models = {(16, 1): TrainedModel(_ByHour(), 0.7, 1.0, {}, 0)}
+    forecasts = forecast_slots(grid, models, slots, ISSUE, lambda *a: None)
+    assert [forecasts[(16, 1, s)].predicted_wait for s in slots] == [28, 28, 30]
+    assert {f.confidence for f in forecasts.values()} == {0.7}
+
+
+def test_forecast_slots_skip_rides_without_a_model_and_use_fallbacks():
+    grid = history_grid(hourly_waits(1, days_before(ISSUE, 3)) | hourly_waits(2, days_before(ISSUE, 3)), [(16, 1), (16, 2)], ISSUE)
+    models = {(16, 2): TrainedModel(None, FALLBACK_CONFIDENCE, 0.0, {14: 33}, 12)}
+    forecasts = forecast_slots(grid, models, [pacific(2026, 12, 7, 14), pacific(2026, 12, 7, 16)], ISSUE, lambda *a: None)
+    assert sorted((k[1], f.predicted_wait) for k, f in forecasts.items()) == [(2, 12), (2, 33)]
+
+
+def test_a_guarded_ride_publishes_the_baseline_the_evaluation_scores_it_against():
+    """Guarded serving reads the seasonal_naive feature; it must equal baseline.py's value, rounded."""
+    from baseline import baseline_slot_predictions
+
+    waits = hourly_waits(1, days_before(ISSUE, 70), range(9, 21), lambda d, h: 10 + d.toordinal() * 7 % 13 + h)
+    grid = history_grid(waits, [(16, 1)], ISSUE)
+    days = [ISSUE + timedelta(days=h) for h in (0, 1, 3, 7, 14, 28)]
+    slots = [pacific(d.year, d.month, d.day, hour, minute) for d in days for hour in (9, 14, 20) for minute in (0, 30)]
+    models = {(16, 1): TrainedModel(None, 0.6, 2.0, {}, 0, guarded=True)}
+    forecasts = forecast_slots(grid, models, slots, ISSUE, lambda *a: None)
+    expected = baseline_slot_predictions(waits, [(16, 1)], slots, ISSUE)
+    assert len(expected) == len(slots)
+    assert {s: forecasts[(16, 1, s)].predicted_wait for s in slots} == {s: int(np.rint(v)) for (_, _, s), v in expected.items()}
+    assert {f.confidence for f in forecasts.values()} == {0.6}
+
+
+def test_forecast_slots_with_no_slots_are_empty():
+    grid = history_grid(hourly_waits(1, days_before(ISSUE, 3)), [(16, 1)], ISSUE)
+    assert forecast_slots(grid, {(16, 1): TrainedModel(_ByHour(), 0.7, 1.0, {}, 0)}, [], ISSUE, lambda *a: None) == {}
+
+
+def test_serving_asks_the_stored_context_of_each_slot_day():
+    grid = history_grid(hourly_waits(1, days_before(ISSUE, 3)), [(16, 1)], ISSUE)
+    asked = []
+    forecast_slots(grid, {(16, 1): TrainedModel(_ByHour(), 0.7, 1.0, {}, 0)},
+                   [pacific(2026, 12, 7, 14), pacific(2026, 12, 9, 14)], ISSUE, lambda p, t, i: asked.append((p, t, i)))
+    assert sorted(asked) == [(16, date(2026, 12, 7), ISSUE), (16, date(2026, 12, 9), ISSUE)]
 
 
 # ---------------------------------------------------------------------------
 # generate_forecasts
 # ---------------------------------------------------------------------------
+
+NOW = pacific(2026, 9, 13, 6, 0)  # pre-open run; issue date Sep 13
+
+
+def _history(rides, n_days=30, hours=range(8, 23), *, issue=date(2026, 9, 13), poison_from_issue=False):
+    rows = [row for r in rides for row in hourly_rows(r, days_before(issue, n_days), hours, lambda d, h: 20 + h + d.day % 7, )]
+    if poison_from_issue:
+        rows += [row for r in rides for row in hourly_rows(r, [issue + timedelta(days=k) for k in range(3)], range(0, 24), 999.0)]
+    return rows
+
+
+def _run(fake_db, rides=(1, 2), now=NOW, days=1, **history):
+    fake_db.results[NAMES_KEY] = ride_names(rides)
+    fake_db.results[HOURLY_KEY] = _history(rides, **history)
+    conn = fake_db.connect("x")
+    written = pipeline.generate_forecasts(conn, now, days=days)
+    return conn, written
+
+
+def _one(conn, fragment):
+    [statement] = [s for s in conn.statements if fragment in s.sql]
+    return statement
+
 
 def test_generate_forecasts_with_no_slots_reads_nothing(fake_db):
-    from pipeline import generate_forecasts
-
     conn = fake_db.connect("x")
-
-    assert generate_forecasts(conn, _pacific(2026, 9, 13, 23, 31), days=1) == 0
+    assert pipeline.generate_forecasts(conn, _pacific(2026, 9, 13, 23, 31), days=1) == 0
     assert conn.statements == []
 
 
 def test_generate_forecasts_raises_when_no_model_can_be_trained(fake_db):
-    from pipeline import generate_forecasts
-
     conn = fake_db.connect("x")  # every SELECT returns no rows
-
     with pytest.raises(RuntimeError, match="No ride models trained"):
-        generate_forecasts(conn, _pacific(2026, 9, 13, 9, 0), days=1)
+        pipeline.generate_forecasts(conn, _pacific(2026, 9, 13, 9, 0), days=1)
     assert not any("DailyForecast" in sql for sql in conn.sql)
 
 
 def test_generate_forecasts_reads_in_one_repeatable_read_snapshot(fake_db):
-    from pipeline import generate_forecasts
-
-    now = _pacific(2026, 9, 13, 9, 0)
-    fake_db.results[NAMES_KEY] = _names([1])
-    fake_db.results[RAW_KEY] = _raw_history_rows([1], now)
-    conn = fake_db.connect("x")
-
-    generate_forecasts(conn, now, days=1)
-
+    conn, _ = _run(fake_db)
     assert conn.sql[0] == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+    assert sum(HOURLY_KEY in sql for sql in conn.sql) == 1  # the baseline reuses the same read
 
 
 def test_generate_forecasts_upserts_one_row_per_ride_per_slot_without_committing(fake_db):
-    from pipeline import generate_forecasts
+    conn, written = _run(fake_db)
 
-    now = _pacific(2026, 9, 13, 9, 0)
-    fake_db.results[NAMES_KEY] = _names([1, 2])
-    fake_db.results[RAW_KEY] = _raw_history_rows([1, 2], now)
-    conn = fake_db.connect("x")
-
-    written = generate_forecasts(conn, now, days=1)
-
-    slots = build_forecast_slots(now, days=1)
-    [upsert] = [s for s in conn.statements if 'INSERT INTO "DailyForecast"' in s.sql]
+    slots = build_forecast_slots(NOW, days=1)
+    upsert = _one(conn, 'INSERT INTO "DailyForecast"')
     assert upsert.many is True
     assert written == len(upsert.params) == 2 * len(slots)
     assert {row[1] for row in upsert.params} == {16}
     assert {row[2] for row in upsert.params} == {1, 2}
     assert {row[5] for row in upsert.params} == set(slots)
     assert all(row[3] in ("Ride 1", "Ride 2") and row[4] == "Land" for row in upsert.params)
-    [model_run] = [s for s in conn.statements if 'INSERT INTO "ModelRun"' in s.sql]
-    [catalog] = [s for s in conn.statements if 'INSERT INTO "RideCatalog"' in s.sql]
-    [park_days] = [s for s in conn.statements if 'INSERT INTO "ParkDayForecast"' in s.sql]
-    [ride_days] = [s for s in conn.statements if 'INSERT INTO "RideDayForecast"' in s.sql]
-    [evaluations] = [s for s in conn.statements if 'INSERT INTO "ForecastEvaluation"' in s.sql]
-    assert model_run.many is False
-    assert catalog.many is True and len(catalog.params) == 2
-    assert park_days.many is True and len(park_days.params) == 1
-    assert ride_days.many is True and len(ride_days.params) == 2
-    # One model run records selected horizons only, not every forecast slot.
-    assert evaluations.many is True and len(evaluations.params) == 2
-    # Committing remains the caller's job.
+    assert _one(conn, 'INSERT INTO "RideCatalog"').many is True
+    assert len(_one(conn, 'INSERT INTO "ParkDayForecast"').params) == 1
+    assert len(_one(conn, 'INSERT INTO "RideDayForecast"').params) == 2
+    model_eval, baseline_eval = [s for s in conn.statements if 'INSERT INTO "ForecastEvaluation"' in s.sql]
+    assert len(model_eval.params) == 2
     assert "commit" not in conn.events
+
+
+def test_evaluations_carry_24_hourly_predictions_with_none_before_opening(fake_db):
+    conn, _ = _run(fake_db)
+    model_eval = [s for s in conn.statements if 'INSERT INTO "ForecastEvaluation"' in s.sql][0]
+    for row in model_eval.params:
+        hourly = row[7]
+        assert len(hourly) == 24
+        assert all(hourly[h] is None for h in PARK_CLOSED_LOCAL_HOURS)
+        assert all(hourly[h] is not None for h in range(8, 24))
+        assert row[6] == round(sum(hourly[8:]) / 16)  # every hour has two equal half-hour slots
+
+
+def test_nothing_from_the_issue_date_on_changes_the_forecasts(fake_db):
+    """Future poisoning for the nightly path: today's partial hours and later must not be read."""
+    clean, _ = _run(fake_db)
+    poisoned, _ = _run(fake_db, poison_from_issue=True)
+    waits = lambda conn: [row[6] for row in _one(conn, 'INSERT INTO "DailyForecast"').params]
+    assert waits(clean) == waits(poisoned)
+    evaluations = lambda conn: [row[6:8] for s in conn.statements if 'INSERT INTO "ForecastEvaluation"' in s.sql for row in s.params]
+    assert evaluations(clean) == evaluations(poisoned)
+
+
+def test_the_model_run_records_phase_timings(fake_db):
+    conn, _ = _run(fake_db)
+    run = [s for s in conn.statements if 'INSERT INTO "ModelRun"' in s.sql][0]
+    metrics = json.loads(run.params[4])
+    assert set(metrics["timings"]) == {"load", "features", "fit"}
+    assert all(v >= 0 for v in metrics["timings"].values())
+    write = _one(conn, "jsonb_set(metrics, ARRAY['timings'")
+    assert write.params[0] == "write" and write.params[1] >= 0 and write.params[2] == run.params[0]
+
+
+class _AnyModel:
+    def predict(self, X):
+        return np.zeros(len(X))
+
+
+def _recorded_metrics(monkeypatch, trained_models, guard=None):
+    recorded = []
+    monkeypatch.setattr(pipeline, "insert_model_run", lambda conn, now, v, fv, metrics: recorded.append(metrics) or "run")
+    pipeline.create_model_run(None, NOW, trained_models, 0, guard=guard)
+    [metrics] = recorded
+    return metrics
+
+
+def test_a_tripped_guard_is_recorded_with_its_rides_kept_out_of_the_boosted_metrics(monkeypatch):
+    guard = PairedErrors(1000, 6000.0, 5000.0)
+    metrics = _recorded_metrics(monkeypatch, {
+        (17, 5): TrainedModel(None, 0.9, 1.0, {}, 0, guarded=True),
+        (16, 2): TrainedModel(None, 0.95, 0.5, {}, 0, guarded=True),
+        (16, 3): TrainedModel(None, FALLBACK_CONFIDENCE, 0.0, {}, 0),
+    }, guard)
+    assert metrics["rideModelCount"] == 3
+    assert metrics["boostedRideCount"] == 0
+    assert metrics["guardedRideCount"] == 2
+    assert metrics["guardedRides"] == [[16, 2], [17, 5]]
+    assert metrics["meanCvMae"] is None  # never the baseline's MAE
+    assert metrics["guard"] == guard.as_metrics() and metrics["guard"]["tripped"] is True
+    json.dumps(metrics)  # stored as jsonb
+
+
+def test_a_quiet_guard_still_records_its_headroom(monkeypatch):
+    guard = PairedErrors(1000, 4600.0, 5000.0)
+    metrics = _recorded_metrics(monkeypatch, {(16, 1): TrainedModel(_AnyModel(), 0.8, 4.0, {}, 0)}, guard)
+    assert (metrics["guardedRideCount"], metrics["guardedRides"]) == (0, [])
+    assert metrics["guard"]["ratio"] == 0.92 and metrics["guard"]["tripped"] is False
+    assert metrics["meanCvMae"] == 4.0
+
+
+def test_no_cv_evidence_records_no_guard(monkeypatch):
+    assert _recorded_metrics(monkeypatch, {(16, 1): TrainedModel(None, FALLBACK_CONFIDENCE, 0.0, {}, 0)})["guard"] is None
+
+
+def test_the_model_run_records_the_guard_end_to_end(fake_db, monkeypatch):
+    seen = []
+    real = pipeline.train_ride_models
+    monkeypatch.setattr(pipeline, "train_ride_models", lambda *a, **k: seen.append(real(*a, **k)) or seen[-1])
+    conn, _ = _run(fake_db)
+    run = [s for s in conn.statements if 'INSERT INTO "ModelRun"' in s.sql][0]
+    metrics = json.loads(run.params[4])
+    [trained] = seen
+    assert trained.guard is not None  # the fixture has enough history for CV
+    assert metrics["guard"] == trained.guard.as_metrics()
+    assert metrics["guardedRides"] == [list(k) for k in sorted(k for k, m in trained.models.items() if m.guarded)]
+
+
+def test_the_model_run_is_labelled_with_the_current_versions(fake_db):
+    """A feature change must bump both, so recorded runs of the old model stay comparable."""
+    conn, _ = _run(fake_db)
+    run = [s for s in conn.statements if 'INSERT INTO "ModelRun"' in s.sql][0]
+    assert run.params[1:3] == (pipeline.MODEL_VERSION, pipeline.FEATURE_VERSION)
+    assert (pipeline.MODEL_VERSION, pipeline.FEATURE_VERSION) == ("lightgbm-global-v5", "issue-date-hourly-v5")
+
+
+def test_training_weather_is_observed_and_reads_only_up_to_the_issue_date(fake_db):
+    conn, _ = _run(fake_db)
+    observations = _one(conn, OBSERVATIONS_KEY)
+    start, end = observations.params
+    assert end == date(2026, 9, 13) and start <= date(2026, 9, 13) - timedelta(days=30)
 
 
 def test_web_historical_fallback_uses_the_same_first_hour_as_forecast_slots():

@@ -1,12 +1,15 @@
 name: Sync Date Context
 
+# Daily, ahead of training, so each run reads tier and weather refreshed that
+# day: the 16-day Open-Meteo forecast and ticket tiers both change daily, and a
+# monthly sync left most forecast days on climatological normals. The primary
+# trigger is cron-job.org, which dispatches this workflow at 04:30
+# America/Los_Angeles, half an hour before it dispatches train.yml. GitHub
+# starts scheduled runs hours late, so the schedule below is a fallback; a
+# repeated sync is harmless (it upserts). ml-service/tests/test_workflows.py
+# pins the ordering of the two fallbacks.
 on:
   schedule:
-    # Daily at 05:30 UTC, ahead of train.yml (06:17 UTC), so each nightly
-    # training run reads tier and weather refreshed that day. The 16-day
-    # Open-Meteo forecast and ticket tiers both change daily; a monthly sync
-    # left most forecast days on climatological normals.
-    # ml-service/tests/test_workflows.py pins this ordering.
     - cron: "30 5 * * *"
   workflow_dispatch:
 

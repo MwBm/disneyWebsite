@@ -1,10 +1,36 @@
 name: Daily Train + Forecast
 
+# The primary trigger is cron-job.org, which dispatches this workflow at 05:00
+# America/Los_Angeles (common.TRAIN_LOCAL_TIME), before the parks open: the
+# run's issue date is then the first day it forecasts, and every earlier day is
+# complete. GitHub starts scheduled runs 7-12 hours late, so the schedule below
+# is only a fallback for a missed dispatch. Both run train.py --once-per-day,
+# which exits without training once today's forecasts exist; dispatch with
+# force to retrain anyway. tests/test_workflows.py pins these rules.
 on:
   schedule:
-    # Avoid the top of the hour, when GitHub may heavily delay scheduled runs.
-    - cron: "17 6 * * *"  # 06:17 UTC daily (11:17pm PDT / 10:17pm PST)
+    # 22:17 PST / 23:17 PDT. GitHub has been starting this slot 7-12 hours
+    # late, which lands it at about 05:00-11:30 Pacific the next morning:
+    # usually after the dispatch (so it skips) and early enough to forecast
+    # the day if the dispatch was missed. An on-time evening start skips too,
+    # because that day's dispatch already issued. Off the top of the hour,
+    # when GitHub delays scheduled runs the most.
+    - cron: "17 6 * * *"
   workflow_dispatch:
+    inputs:
+      force:
+        description: "Train even if today's forecasts were already issued"
+        type: boolean
+        default: false
+
+# A dispatch and the fallback can overlap. Queue the second run so its
+# once-per-day check sees the first run's committed ModelRun.
+concurrency:
+  group: train
+  cancel-in-progress: false
+
+permissions:
+  contents: read
 
 jobs:
   train:
@@ -27,4 +53,10 @@ jobs:
         working-directory: ml-service
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
-        run: python train.py
+          FORCE: ${{ inputs.force }}
+        run: |
+          if [ "$FORCE" = "true" ]; then
+            python train.py
+          else
+            python train.py --once-per-day
+          fi

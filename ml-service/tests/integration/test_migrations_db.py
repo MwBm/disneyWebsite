@@ -205,3 +205,118 @@ def test_every_table_in_the_migrated_database_has_rls(pg):
         "WHERE n.nspname = 'public' AND c.relkind = 'r' AND NOT c.relrowsecurity"
     ).fetchall()
     assert without_rls == [], f"enable row level security on {without_rls}"
+
+
+# ---------------------------------------------------------------------------
+# Views: HourlyWait and any later view
+# ---------------------------------------------------------------------------
+
+HOURLY_WAIT = "20261207000000_hourly_wait_view"
+
+
+def _apply_from(conn, first: str) -> None:
+    names = _migration_names()
+    for name in names[names.index(first):]:
+        conn.execute(_migration_sql(name))
+
+
+def test_every_view_runs_with_the_callers_privileges(pg):
+    """A view runs as its owner unless security_invoker is set, which bypasses RLS.
+
+    Guards future migrations: production's postgres owns every view and has
+    BYPASSRLS, so an owner-privileged view granted to the Data API would expose
+    every row of every table it reads.
+    """
+    views = pg.execute(
+        "SELECT c.relname, coalesce('security_invoker=true' = ANY(c.reloptions), false) "
+        "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = 'public' AND c.relkind IN ('v', 'm')"
+    ).fetchall()
+    assert ("HourlyWait", True) in views
+    assert [name for name, invoker in views if not invoker] == []
+
+
+@pytest.mark.parametrize("role", ["anon", "authenticated"])
+def test_data_api_roles_cannot_read_hourly_wait(supabase_like_db, role):
+    _apply_from(supabase_like_db, LOCKDOWN)
+
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        _as_role(supabase_like_db, role, 'SELECT count(*) FROM "HourlyWait"')
+
+
+def test_a_grant_on_hourly_wait_alone_still_exposes_no_rows(supabase_like_db):
+    """With security_invoker the caller needs the base tables too, which the lockdown revoked."""
+    _apply_from(supabase_like_db, LOCKDOWN)
+    supabase_like_db.execute('GRANT SELECT ON "HourlyWait" TO anon')
+
+    with pytest.raises(psycopg.errors.InsufficientPrivilege, match="WaitTimeRecord|HourlyWaitSummary"):
+        _as_role(supabase_like_db, "anon", 'SELECT count(*) FROM "HourlyWait"')
+
+
+def test_hourly_wait_still_hides_rows_if_base_table_grants_come_back(supabase_like_db):
+    """Even with every grant restored, RLS on the base tables applies through the view."""
+    _apply_from(supabase_like_db, LOCKDOWN)
+    supabase_like_db.execute('GRANT SELECT ON "HourlyWait", "WaitTimeRecord", "HourlyWaitSummary" TO anon')
+
+    assert _as_role(supabase_like_db, "anon", 'SELECT count(*) FROM "HourlyWait"') == [(0,)]
+    assert supabase_like_db.execute('SELECT count(*) FROM "HourlyWait"').fetchone() == (1,)
+
+
+# ---------------------------------------------------------------------------
+# WeatherObservation
+# ---------------------------------------------------------------------------
+
+WEATHER = "20261208000000_weather_observation_and_schedule"
+WEATHER_ROW = (
+    'INSERT INTO "WeatherObservation" (date, "tempHigh", "tempLow", "precipMm", source) '
+    "VALUES ('2026-12-01', 61.7, 44.0, 0.0, 'test')"
+)
+
+
+@pytest.mark.parametrize("role", ["anon", "authenticated"])
+def test_data_api_roles_cannot_touch_weather_observations(supabase_like_db, role):
+    _apply_from(supabase_like_db, LOCKDOWN)
+    supabase_like_db.execute(WEATHER_ROW)
+
+    for sql in ('SELECT count(*) FROM "WeatherObservation"', WEATHER_ROW + " RETURNING date"):
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            _as_role(supabase_like_db, role, sql)
+
+
+def test_weather_observations_are_revoked_even_if_default_grants_came_back(supabase_like_db):
+    """The migration revokes explicitly, so it does not rely on the lockdown's default privileges alone."""
+    names = _migration_names()
+    for name in names[names.index(LOCKDOWN):names.index(WEATHER)]:
+        supabase_like_db.execute(_migration_sql(name))
+    supabase_like_db.execute(
+        "ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON TABLES TO anon, authenticated"
+    )
+    _apply_from(supabase_like_db, WEATHER)
+
+    grants = supabase_like_db.execute(
+        "SELECT grantee FROM information_schema.role_table_grants "
+        "WHERE table_name = 'WeatherObservation' AND grantee IN ('anon', 'authenticated')"
+    ).fetchall()
+    assert grants == []
+
+
+def test_weather_observations_stay_hidden_by_rls_if_a_grant_is_added_back(supabase_like_db):
+    _apply_from(supabase_like_db, LOCKDOWN)
+    supabase_like_db.execute(WEATHER_ROW)
+    supabase_like_db.execute('GRANT SELECT ON "WeatherObservation" TO anon')
+
+    assert _as_role(supabase_like_db, "anon", 'SELECT count(*) FROM "WeatherObservation"') == [(0,)]
+
+
+def test_schedule_columns_are_nullable_for_rows_synced_before_them(pg):
+    pg.execute(
+        'INSERT INTO "DateContext" (id, date, "parkId") VALUES (\'old\', \'2026-11-01\', 16)'
+    )
+    pg.execute(
+        'INSERT INTO "DateContext" (id, date, "parkId", "openingTime", "closingTime", "llmpPriceCents") '
+        "VALUES ('new', '2026-12-08', 16, '2026-12-08 16:00', '2026-12-09 07:00', 3200)"
+    )
+    rows = pg.execute(
+        'SELECT id, "openingTime" IS NULL, "closingTime" IS NULL, "llmpPriceCents" FROM "DateContext" ORDER BY id'
+    ).fetchall()
+    assert rows == [("new", False, False, 3200), ("old", True, True, None)]

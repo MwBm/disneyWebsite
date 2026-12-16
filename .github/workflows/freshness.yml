@@ -2,7 +2,7 @@ name: Forecast Freshness
 
 on:
   schedule:
-    # Run well after the 06:17 UTC train. Avoid :00, when GitHub's scheduler
+    # Run after the 05:00 Pacific train dispatch. Avoid :00, when GitHub's scheduler
     # is busiest, and keep this alert separate from successful collection.
     - cron: "47 13 * * *"
   workflow_dispatch:
@@ -24,6 +24,8 @@ jobs:
         working-directory: ml-service
         run: pip install -r requirements.txt
 
+      # Also fails when the latest model run's runtime guard tripped (forecasts are the
+      # seasonal-naive baseline); a guard ratio above 1.0 only adds a warning annotation.
       - name: Check forecast freshness
         working-directory: ml-service
         env:

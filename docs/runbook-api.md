@@ -181,9 +181,10 @@ Takes no parameters, so one cache entry serves every visitor. **Returns:** `{ da
 **Auth:** `Authorization: Bearer $CRON_SECRET`. The route returns 500 when the secret is unset.
 
 Called daily at 05:30 UTC by `sync-date-context.yml`, ahead of training, or on demand. It runs `syncDateContext(365)` (`src/lib/date-context.ts`) for both parks:
-- fetches ThemeParks.wiki park hours, Lightning Lane prices and ticketed events, and turns them into a tier (0–5);
-- fetches Open-Meteo weather for the first 16 days, with climatological normals beyond (a weather failure falls back to normals for every date);
-- computes holiday and school-break flags;
+- fetches ThemeParks.wiki park hours, Lightning Lane prices and ticketed events, and turns them into a tier (0–5). ThemeParks.wiki only publishes about a month ahead, so only those dates get a row;
+- stores the raw values too (`openingTime`, `closingTime`, `llmpPriceCents`): the source keeps no history, so a day not stored is lost;
+- fetches Open-Meteo weather for the first `forecastHorizonDays` (16, in `src/lib/weather-config.json`), with climatological normals beyond (a weather failure falls back to normals for every date);
+- computes holiday and school-break flags (ml-service reads the same rules from the generated `calendar-dates.json` instead);
 - upserts `DateContext` (5 at a time), skipping dates whose tier was fetched in the last 12 h (`SYNC_FRESH_HOURS`), so every daily run refreshes every date while a same-day rerun skips them.
 
 **Returns:**

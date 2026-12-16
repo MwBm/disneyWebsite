@@ -7,10 +7,13 @@ These tests keep the guard against that from quietly drifting.
 import os
 import re
 import subprocess
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
 import pytest
 import yaml
+
+from common import PARK_TZ, TRAIN_LOCAL_TIME
 
 REPO = Path(__file__).resolve().parents[2]
 WORKFLOWS_DIR = REPO / ".github" / "workflows"
@@ -200,3 +203,76 @@ def test_sync_calls_the_endpoint_for_an_https_app_url(tmp_path, app_url):
     assert curl_args[-1] == "https://disney.example.app/api/cron/sync-date-context"
     assert "Authorization: Bearer test-secret" in curl_args
     assert "-fsS" in curl_args
+
+
+# ---------------------------------------------------------------------------
+# train.yml: dispatched before opening, with a guarded fallback schedule
+# ---------------------------------------------------------------------------
+
+
+def _train_step() -> dict:
+    [step] = [s for s in WORKFLOWS["train.yml"]["jobs"]["train"]["steps"] if "train.py" in s.get("run", "")]
+    return step
+
+
+def test_train_can_be_dispatched_with_a_force_switch():
+    dispatch = _triggers(WORKFLOWS["train.yml"])["workflow_dispatch"]
+    force = dispatch["inputs"]["force"]
+    assert (force["type"], force["default"]) == ("boolean", False)
+    assert _train_step()["env"]["FORCE"] == "${{ inputs.force }}"
+
+
+# How late GitHub started scheduled runs, late October to early December 2026.
+GITHUB_SCHEDULE_DELAY = (timedelta(hours=7), timedelta(hours=12))
+
+
+@pytest.mark.parametrize("day", [date(2027, 1, 15), date(2027, 7, 15)], ids=["PST", "PDT"])
+def test_an_on_time_fallback_starts_after_that_days_dispatch(day):
+    """On time, the fallback runs the same Pacific day after cron-job.org's
+    dispatch, so --once-per-day finds that day's forecasts and skips."""
+    minutes = _daily_cron_minutes("train.yml")
+    on_time = datetime.combine(day, time(minutes // 60, minutes % 60), tzinfo=timezone.utc).astimezone(PARK_TZ)
+    dispatch = datetime.combine(on_time.date(), TRAIN_LOCAL_TIME, tzinfo=PARK_TZ)
+    assert on_time > dispatch
+
+
+@pytest.mark.parametrize("day", [date(2027, 1, 15), date(2027, 7, 15)], ids=["PST", "PDT"])
+@pytest.mark.parametrize("delay", GITHUB_SCHEDULE_DELAY, ids=["7h", "12h"])
+def test_a_late_fallback_still_forecasts_most_of_the_next_day(day, delay):
+    """GitHub's usual lag lands the fallback the next Pacific morning, after the
+    dispatch (it skips) and before noon (a missed dispatch costs a morning, not a day)."""
+    minutes = _daily_cron_minutes("train.yml")
+    on_time = datetime.combine(day, time(minutes // 60, minutes % 60), tzinfo=timezone.utc)
+    late = (on_time + delay).astimezone(PARK_TZ)
+    next_day = on_time.astimezone(PARK_TZ).date() + timedelta(days=1)
+    assert late.date() == next_day
+    assert TRAIN_LOCAL_TIME <= late.time() < time(12, 0), late
+
+
+def test_overlapping_train_runs_queue_instead_of_running_together():
+    assert WORKFLOWS["train.yml"]["concurrency"] == {"group": "train", "cancel-in-progress": False}
+
+
+def test_train_only_reads_the_repository():
+    assert WORKFLOWS["train.yml"]["permissions"] == {"contents": "read"}
+
+
+def _run_train_script(tmp_path: Path, force: str) -> list[str]:
+    """Run the train step's script with a stub python that records its arguments."""
+    calls = tmp_path / "python-calls"
+    stub = tmp_path / "python"
+    stub.write_text(f'#!/usr/bin/env bash\necho "$*" >> "{calls}"\n')
+    stub.chmod(0o755)
+    env = {"PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}", "FORCE": force}
+    result = subprocess.run(["bash", "-e", "-c", _train_step()["run"]], env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    return calls.read_text().splitlines()
+
+
+@pytest.mark.parametrize("force", ["", "false"], ids=["schedule", "dispatch"])
+def test_scheduled_and_plain_dispatched_runs_train_once_per_day(tmp_path, force):
+    assert _run_train_script(tmp_path, force) == ["train.py --once-per-day"]
+
+
+def test_a_forced_dispatch_always_trains(tmp_path):
+    assert _run_train_script(tmp_path, "true") == ["train.py"]

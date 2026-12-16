@@ -1,5 +1,6 @@
 """The ml-service jobs against real Postgres: SQL, transactions, enum casts."""
 
+import json
 import uuid
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -13,6 +14,7 @@ import train
 from collect import upsert_wait_records
 from common import log_collect_run, run_logged_job
 from model import MIN_SAMPLES
+import pipeline
 from pipeline import build_forecast_slots
 
 pytestmark = pytest.mark.integration
@@ -129,8 +131,9 @@ def _seed_training_data(pg, now):
         )
         today = now.astimezone(PT).date()
         cur.executemany(
-            'INSERT INTO "HourlyWaitSummary" (id, "rideId", "rideName", "landName", date, hour, "avgWait", "peakWait", "sampleCount", "isOpen") '
-            "VALUES (%s, 1, 'Ride 1', 'Land', %s, %s, %s, %s, 2, true)",
+            'INSERT INTO "HourlyWaitSummary" (id, "rideId", "rideName", "landName", date, hour, "avgWait", "peakWait", '
+            '"sampleCount", "observedSampleCount", "openSampleCount", "isOpen") '
+            "VALUES (%s, 1, 'Ride 1', 'Land', %s, %s, %s, %s, 2, 2, 2, true)",
             [(str(uuid.uuid4()), datetime.combine(today - timedelta(days=d), datetime.min.time()), h, 30.0 + h, 40 + h)
              for d in range(31, 60) for h in range(8, 23)],
         )
@@ -142,7 +145,7 @@ def _seed_training_data(pg, now):
         )
 
 
-def test_train_writes_the_full_window_and_reruns_upsert_in_place(pg):
+def test_train_writes_the_full_window_and_reruns_upsert_in_place(pg, open_meteo):
     now = datetime.now(timezone.utc)
     _seed_training_data(pg, now)
 
@@ -161,6 +164,111 @@ def test_train_writes_the_full_window_and_reruns_upsert_in_place(pg):
     runs = _runs(pg)
     assert [(job, success) for job, _, success, _ in runs] == [("train", True), ("train", True)]
     assert runs[0][1] == first_count
+
+
+def test_once_per_day_skips_a_second_run_on_the_same_pacific_date(pg, open_meteo):
+    now = datetime.now(timezone.utc)
+    _seed_training_data(pg, now)
+
+    assert train.main(["--once-per-day"]) == 0
+    first = _count(pg, "ModelRun", "version = %s", (pipeline.MODEL_VERSION,))
+    assert train.main(["--once-per-day"]) == 0
+
+    assert first == 1
+    assert _count(pg, "ModelRun", "version = %s", (pipeline.MODEL_VERSION,)) == 1
+    assert [(job, success) for job, _, success, _ in _runs(pg)] == [("train", True)]
+    # Without the flag (a forced dispatch) it trains again.
+    assert train.main() == 0
+    assert _count(pg, "ModelRun", "version = %s", (pipeline.MODEL_VERSION,)) == 2
+
+
+def _model_run(pg, version, cutoff):
+    pg.execute(
+        'INSERT INTO "ModelRun" (id, version, "featureVersion", "trainingCutoff", metrics) VALUES (%s, %s, %s, %s, %s)',
+        (str(uuid.uuid4()), version, "f", cutoff, "{}"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("cutoff", "now", "issued"),
+    [
+        # 05:03 PST on Dec 7 issued Dec 7: a later run that day skips.
+        (datetime(2026, 12, 7, 13, 3), datetime(2026, 12, 7, 20, 0, tzinfo=timezone.utc), True),
+        # 23:10 PST on Dec 6 is still Dec 6 in the park, though Dec 7 in UTC.
+        (datetime(2026, 12, 7, 7, 10), datetime(2026, 12, 7, 13, 0, tzinfo=timezone.utc), False),
+        (datetime(2026, 12, 7, 7, 10), datetime(2026, 12, 7, 7, 50, tzinfo=timezone.utc), True),
+        # Yesterday's pre-open run does not count for today.
+        (datetime(2026, 12, 6, 13, 3), datetime(2026, 12, 7, 13, 0, tzinfo=timezone.utc), False),
+        # PDT: 05:00 PDT on Jul 4 is 12:00 UTC.
+        (datetime(2026, 7, 4, 12, 0), datetime(2026, 7, 5, 6, 59, tzinfo=timezone.utc), True),
+        (datetime(2026, 7, 4, 12, 0), datetime(2026, 7, 5, 7, 0, tzinfo=timezone.utc), False),
+    ],
+)
+def test_issued_today_compares_pacific_dates(pg, cutoff, now, issued):
+    _model_run(pg, pipeline.MODEL_VERSION, cutoff)
+    assert train.issued_on_issue_date(pg, now) is issued
+
+
+def test_issued_today_ignores_other_model_versions_and_the_baseline(pg):
+    cutoff = datetime(2026, 12, 7, 13, 3)
+    _model_run(pg, "xgboost-per-ride-v2", cutoff)
+    _model_run(pg, "seasonal-naive-v1", cutoff)
+    assert train.issued_on_issue_date(pg, datetime(2026, 12, 7, 20, 0, tzinfo=timezone.utc)) is False
+
+
+def test_train_deactivates_a_stale_ride_and_writes_it_no_forecast(pg, open_meteo):
+    now = datetime.now(timezone.utc)
+    _seed_training_data(pg, now)
+    # Ride 3 was open for two weeks, then closed for refurbishment 10 days ago.
+    for d in range(10, 25):
+        _insert_raw(pg, 3, now - timedelta(days=d), 45)
+    _insert_raw(pg, 3, now - timedelta(hours=2), 0, is_open=False)
+    # A previous run listed it as active.
+    pg.execute(
+        'INSERT INTO "RideCatalog" ("parkId", "rideId", "rideName", "landName", "isActive") '
+        "VALUES (16, 3, 'Ride 3', 'Land', true)"
+    )
+
+    assert train.main() == 0
+
+    active = dict(pg.execute('SELECT "rideId", "isActive" FROM "RideCatalog" ORDER BY "rideId"').fetchall())
+    assert active == {1: True, 2: True, 3: False}
+    assert _count(pg, "DailyForecast", '"rideId" = 3') == 0
+    assert _count(pg, "RideDayForecast", '"rideId" = 3') == 0
+    assert _count(pg, "DailyForecast", '"rideId" = 1') > 0
+    [metrics] = [row[0] for row in pg.execute(
+        'SELECT metrics FROM "ModelRun" WHERE version = %s', (pipeline.MODEL_VERSION,)
+    ).fetchall()]
+    assert metrics["staleRideCount"] == 1
+    # The runtime guard's state round-trips through jsonb, quiet on this healthy history.
+    guard = metrics["guard"]
+    assert set(guard) == {"rows", "modelMae", "baselineMae", "ratio", "limit", "tripped"}
+    assert guard["rows"] > 0 and guard["limit"] == 1.05 and guard["tripped"] is False
+    assert 0 < guard["ratio"] < 1.05
+    assert (metrics["guardedRideCount"], metrics["guardedRides"]) == (0, [])
+
+
+def test_train_records_the_seasonal_naive_baseline_beside_the_model(pg, open_meteo):
+    from baseline import BASELINE_VERSION
+
+    now = datetime.now(timezone.utc)
+    _seed_training_data(pg, now)
+
+    assert train.main() == 0
+
+    runs = dict(pg.execute('SELECT version, id FROM "ModelRun"').fetchall())
+    assert set(runs) == {pipeline.MODEL_VERSION, BASELINE_VERSION}
+    baseline = pg.execute(
+        'SELECT "rideId", "horizonBucket", "predictedAvgWait" FROM "ForecastEvaluation" WHERE "modelRunId" = %s',
+        (runs[BASELINE_VERSION],),
+    ).fetchall()
+    model = pg.execute(
+        'SELECT "rideId", "horizonBucket" FROM "ForecastEvaluation" WHERE "modelRunId" = %s',
+        (runs[pipeline.MODEL_VERSION],),
+    ).fetchall()
+    # Ride 1 has four weeks of history; ride 2 only two days, both covered by a fallback rule.
+    assert sorted((r, b) for r, b, _ in baseline) == sorted(model)
+    assert all(0 <= wait <= 300 for _, _, wait in baseline)
 
 
 # ---------------------------------------------------------------------------
@@ -309,19 +417,19 @@ def test_archive_deletes_forecasts_older_than_the_retention_window(pg):
 
 def test_training_history_includes_raw_rows_older_than_the_retention_window(pg):
     """A late archive must not open a gap in training data."""
-    from pipeline import fetch_training_history
+    from pipeline import load_hourly_history
 
     now = datetime.now(timezone.utc)
     _insert_raw(pg, 1, now - timedelta(days=45), 30)   # unarchived, older than 30 days
     _insert_raw(pg, 1, now - timedelta(days=2), 40)
 
-    history = fetch_training_history(pg)
+    waits, _ = load_hourly_history(pg)
 
-    assert sorted(r.wait_time for r in history) == [30, 40]
+    assert sorted(w.avg_wait for w in waits.values()) == [30, 40]
 
 
 def test_training_history_uses_the_most_recent_name_across_both_tables(pg):
-    from pipeline import fetch_training_history
+    from pipeline import load_hourly_history
 
     pg.execute(
         'INSERT INTO "HourlyWaitSummary" (id, "rideId", "rideName", "landName", date, hour, "avgWait", "peakWait", "sampleCount", "isOpen") '
@@ -330,10 +438,10 @@ def test_training_history_uses_the_most_recent_name_across_both_tables(pg):
     _insert_raw(pg, 312, datetime.now(timezone.utc) - timedelta(days=1), 55)
     pg.execute('UPDATE "WaitTimeRecord" SET "rideName" = %s', ("Soarin' Around the World",))
 
-    history = fetch_training_history(pg)
+    waits, names = load_hourly_history(pg)
 
-    assert {r.ride_name for r in history} == {"Soarin' Around the World"}
-    assert len(history) == 2
+    assert names == {(16, 312): ("Soarin' Around the World", "Land")}  # the newest sighting, raw
+    assert len(waits) == 1  # the archived hour has no open sample, so it is not an hour of data
 
 
 def test_generate_forecasts_refuses_to_run_after_other_statements_in_its_transaction(pg):
@@ -379,3 +487,69 @@ def test_fetch_status_only_counts_successful_train_runs(pg):
         datetime(2026, 10, 12, 6, 30),
         datetime(2026, 8, 20, 12, 0),
     )
+
+
+def _model_run_with(pg, version, cutoff, metrics):
+    pg.execute(
+        'INSERT INTO "ModelRun" (id, version, "featureVersion", "trainingCutoff", metrics) VALUES (%s, %s, %s, %s, %s)',
+        (str(uuid.uuid4()), version, "f", cutoff, json.dumps(metrics)),
+    )
+
+
+def test_fetch_latest_guard_on_an_empty_database(pg):
+    assert check_freshness.fetch_latest_guard(pg) == (None, None)
+
+
+def test_fetch_latest_guard_reads_the_newest_run_that_recorded_one(pg):
+    base = datetime(2026, 12, 15, 13, 0)
+    tripped = {"rows": 650000, "modelMae": 7.8, "baselineMae": 6.9, "ratio": 1.1304, "limit": 1.05, "tripped": True}
+    _model_run_with(pg, pipeline.MODEL_VERSION, base - timedelta(days=1), {"guard": {**tripped, "tripped": False}})
+    _model_run_with(pg, pipeline.MODEL_VERSION, base, {"guard": tripped})
+    _model_run_with(pg, "seasonal-naive-v1", base + timedelta(seconds=1), {"rideCount": 50})  # newer, no guard
+    _model_run_with(pg, "xgboost-per-ride-v4", base + timedelta(hours=1), {"meanCvMae": 5.0})  # pre-P6, no guard
+
+    ran_at, guard = check_freshness.fetch_latest_guard(pg)
+
+    assert ran_at == base
+    assert guard == tripped and guard["tripped"] is True and guard["ratio"] == 1.1304  # jsonb types round-trip
+
+
+def test_fetch_latest_guard_returns_a_null_guard_as_none(pg):
+    cutoff = datetime(2026, 12, 15, 13, 0)
+    _model_run_with(pg, pipeline.MODEL_VERSION, cutoff, {"guard": None})  # a run without CV evidence
+    assert check_freshness.fetch_latest_guard(pg) == (cutoff, None)
+
+
+def test_train_stores_observed_weather_and_trains_on_it(pg, open_meteo):
+    now = datetime.now(timezone.utc)
+    _seed_training_data(pg, now)
+    today = now.astimezone(PT).date()
+    yesterday, older = today - timedelta(days=1), today - timedelta(days=3)
+    open_meteo.days = {yesterday: (66.0, 48.0, 0.0), older: (58.0, 45.0, 7.5)}
+
+    assert train.main() == 0
+
+    stored = pg.execute(
+        'SELECT date::date, "tempHigh", "tempLow", "precipMm", source FROM "WeatherObservation" ORDER BY date'
+    ).fetchall()
+    assert stored == [(older, 58.0, 45.0, 7.5, "open-meteo-archive"), (yesterday, 66.0, 48.0, 0.0, "open-meteo-archive")]
+    [metrics] = pg.execute(
+        'SELECT metrics FROM "ModelRun" WHERE version = %s', (pipeline.MODEL_VERSION,)
+    ).fetchone()
+    coverage = metrics["contextCoverage"]
+    # Training coverage counts (park, day)s with training hours: 29 raw days and 29
+    # archived days in park 16. Observed weather covers 2 of them.
+    assert coverage["training"]["n"] == 58
+    assert coverage["training"]["weather"] == pytest.approx(2 / 58, abs=1e-4)
+    assert coverage["training"]["tier"] == 1.0
+    assert coverage["serving"]["tier"] == 1.0 and coverage["serving"]["weather"] == 1.0
+
+
+def test_train_succeeds_when_the_weather_archive_is_down(pg, open_meteo):
+    _seed_training_data(pg, datetime.now(timezone.utc))
+    open_meteo.status = 503
+
+    assert train.main() == 0
+
+    assert _count(pg, "WeatherObservation") == 0
+    assert _count(pg, "DailyForecast") > 0
